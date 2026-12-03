@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+build/
+dist/
+
+# data, results, checkpoints
+data/
+data_legacy/
+output/
+warmup*/
+checkpoints/
+
+# fetched by scripts/setup_env.sh
+submodules/diff-gaussian-rasterization_radeg/third_party/
