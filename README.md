@@ -150,8 +150,7 @@ object can be read from `eval_render/pred_surrogateid/<frame>.png`.
 ├── evaluation/               2D and 3D evaluation
 ├── applications/             object extraction and removal
 ├── tools/                    COLMAP conversion (convert.py), MOS Detic label conversion
-├── dataset/                  dataset preprocessing (Replica, ScanNet, Hypersim)
-├── resources/                label mappings
+├── resources/                ScanNet class lists used by the evaluation
 ├── submodules/               CUDA extensions
 └── scripts/                  environment, training and evaluation entry points
 ```
