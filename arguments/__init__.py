@@ -70,8 +70,6 @@ class PipelineParams(ParamGroup):
         self.convert_SHs_python = False
         self.compute_cov3D_python = False
         self.debug = False
-        self.skip_warmup = False
-        self.ply_path = ""
         super().__init__(parser, "Pipeline Parameters")
 
 class OptimizationParams(ParamGroup):
@@ -91,14 +89,10 @@ class OptimizationParams(ParamGroup):
         self.opacity_reset_interval = 3000
         self.densify_from_iter = 500
         self.densify_until_iter = 15_000
-        self.densify_sem_until_iter = 0  # if >0: resume densification during SEM recovery phase until this iter
         self.densify_grad_threshold = 0.0002
-        self.prune_min_opacity = 0.005  # opacity threshold for pruning in densify_and_prune
-        self.geo_contrastive = False
         self.depth_of_contrib_ids = 5
         self.lambda_normal = 0.05
         self.normal_start_iter = 15000
-        self.normal_fg_only = False
         # Decoupled appearance correction (RaDe-GS style)
         # 0: disabled, 1: GS (3x4 affine per view), 3: PGSR (per-view exp(scale)+bias)
         self.use_decoupled_appearance = 0
@@ -108,31 +102,9 @@ class OptimizationParams(ParamGroup):
         self.gs_appearance_lr_final = 1e-3
         self.gs_appearance_lr_delay_steps = 0
         self.gs_appearance_lr_delay_mult = 0.0
-        # ---- Multi-view geometry loss (RaDe-GS / PGSR style) ----
-        # Forward-backward reprojection consistency between the current view
-        # and a randomly chosen nearest training view.  Set lambda > 0 to enable.
-        self.lambda_multi_view_geo = 0.0
-        self.lambda_multi_view_ncc = 0.0
-        self.multi_view_pixel_noise_th = 1.0
         self.semantic_start_iter = -1
-        self.sem_strict_assign = False
         self.lambda_sem = 0.0
         self.sem_incorrect_ratio_thr_iter0 = 1.0
-        self.sem_incorrect_ratio_thr_iter1 = 1.0
-        self.sem_incorrect_ratio_thr_iter2 = 1.0
-        self.sem_incorrect_ratio_thr_iter3 = 1.0
-        self.lambda_inst = 0.0
-        self.lambda_dist = 0.0
-        self.sem_pause_after_iters = []  # pause voting after these sem_iter_counts e.g. 2 4
-        self.sem_resume_iter = -1        # resume voting at this training iter (single, legacy)
-        self.sem_resume_iters = []       # list of resume training iters e.g. 22500 30000
-        self.sem_reset_assign_on_resume = False  # reset Gaussian semantic assignments to 0 on each resume
-        self.low_opacity_sem_schedule = []   # per-phase lambda for opacity < thr e.g. 1.0 0.05
-        self.high_opacity_sem_schedule = []  # per-phase lambda for opacity >= thr e.g. 0.1 0.005
-        self.lambda_sem_depth = 0.0          # depth distortion loss weight on wrong-class pixels
-        self.lambda_sem_normal = 0.0         # normal consistency loss weight on wrong-class pixels
-        self.sem_conf_assign_thr = 0.5       # confidence threshold for assignment filter (replaces weight_by_class filter)
-        self.sem_opacity_thr = 0.5           # opacity threshold for low/high opacity split in sem loss
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):

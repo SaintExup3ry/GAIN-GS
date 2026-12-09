@@ -145,7 +145,7 @@ object can be read from `eval_render/pred_surrogateid/<frame>.png`.
 ├── arguments/                model / pipeline / optimisation arguments
 ├── scene/                    GaussianModel (per-Gaussian semantic and instance ids), cameras, dataset readers
 ├── gaussian_renderer/        rasterizer wrapper
-├── utils/                    losses, graphics and image helpers, completion_backends.py (completion classifier)
+├── utils/                    losses, graphics and image helpers
 ├── util/                     camera math, panoptic quality, metrics
 ├── evaluation/               2D and 3D evaluation
 ├── applications/             object extraction and removal
