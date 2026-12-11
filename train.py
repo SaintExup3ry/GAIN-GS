@@ -17,7 +17,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torchvision
 
 from tqdm import tqdm
 from argparse import ArgumentParser, Namespace
@@ -73,29 +72,11 @@ def visualize_obj(objects):
     return rgb_mask
 
 
-def load_real_gt_instance(source_path, image_name, pred_shape, is_mos):
-    """Load real GT instance map: NPY for MOS, PNG for ScanNet/Replica."""
-    if is_mos:
-        path = os.path.join(source_path, "instance", image_name + ".npy")
-        if os.path.exists(path):
-            return np.load(path).astype(np.int64)
-    else:
-        from PIL import Image as _PIL
-        path = os.path.join(source_path, "rs_instance", image_name + ".png")
-        if os.path.exists(path):
-            return np.array(_PIL.open(path)).astype(np.int64)
-    return np.zeros(pred_shape, dtype=np.int64)
-
-
 SCANNET_CLASS_NAMES = [
     'void','wall','floor','cabinet','bed','chair','sofa','table',
     'door','window','counter','shelves','curtain','ceiling',
     'fridge','television','person','toilet','sink','lamp','bag','otherprop'
 ]
-
-# Replica uses ScanNet-reduced labels (mapped via replica_to_scannet_reduced.csv),
-# so class names are the same as SCANNET_CLASS_NAMES.
-REPLICA_CLASS_NAMES = SCANNET_CLASS_NAMES
 
 # MOS (Many-Object Scenes): internally remapped to 3 classes so that
 # class 0 stays void/unassigned (consistent with ScanNet/Replica).
@@ -488,25 +469,12 @@ def get_camera_instance_maps(viewpoint_cam):
     if gt_obj is None:
         gt_obj = viewpoint_cam.objects
 
-    # 항상 [H, W]로 반환
+    # Always return [H, W]
     gt_obj = gt_obj.long()
     if gt_obj.dim() > 2:
         gt_obj = gt_obj.view(-1, gt_obj.shape[-2], gt_obj.shape[-1])[0]
 
     return gt_obj
-
-
-def get_camera_semantic_maps(viewpoint_cam):
-    gt_sem = getattr(viewpoint_cam, "semantics", None)
-    if gt_sem is None:
-        return None, None
-
-    gt_sem = gt_sem.long()
-    if gt_sem.dim() > 2:
-        gt_sem = gt_sem.view(-1, gt_sem.shape[-2], gt_sem.shape[-1])[0]
-
-    # semantic은 original이 따로 없으므로 같은 걸 두 번 반환
-    return gt_sem, gt_sem.clone()
 
 
 def compute_rgb_loss(image, gt_image, lambda_dssim):
@@ -606,120 +574,6 @@ def evaluate_reconstruction(gaussians, scene, pipe, background, iteration, save_
     print(f"[EVAL] Results saved to {result_path}")
 
     return avg_psnr, avg_ssim, avg_lpips
-
-
-def get_semantic_map_for_warp(viewpoint_cam, is_mos=False):
-    sem = getattr(viewpoint_cam, "semantics", None)
-    if sem is None:
-        sem = getattr(viewpoint_cam, "original_semantics", None)
-        if sem is None:
-            return None
-        sem = sem.long() if isinstance(sem, torch.Tensor) else torch.as_tensor(sem).long()
-        if is_mos:
-            sem = remap_mos_labels(sem)
-    else:
-        sem = sem.long() if isinstance(sem, torch.Tensor) else torch.as_tensor(sem).long()
-    if sem.dim() > 2:
-        sem = sem.reshape(-1, sem.shape[-2], sem.shape[-1])[0]
-    return sem
-
-
-@torch.no_grad()
-def warp_semantic_from_src_to_cur_by_coord(cur_pkg, cur_cam, src_cam, src_sem):
-    """Warp src-view semantic map into the current view using rendered 3D coords."""
-    coord = cur_pkg.get("coord", None)
-    if coord is None:
-        return None, None
-    device = coord.device
-    _, H, W = coord.shape
-    src_sem = src_sem.to(device=device, dtype=torch.long)
-    if src_sem.dim() > 2:
-        src_sem = src_sem.reshape(-1, src_sem.shape[-2], src_sem.shape[-1])[0]
-
-    xyz = coord.permute(1, 2, 0).reshape(-1, 3)
-    ones = torch.ones((xyz.shape[0], 1), device=device, dtype=xyz.dtype)
-    xyz_cam_h = torch.cat([xyz, ones], dim=1)
-    cur_view_inv = cur_cam.world_view_transform.inverse().to(device=device, dtype=xyz.dtype)
-    xyz_world = (xyz_cam_h @ cur_view_inv)[:, :3]
-
-    xyz_world_h = torch.cat([xyz_world, ones], dim=1)
-    clip = xyz_world_h @ src_cam.full_proj_transform.to(device=device, dtype=xyz.dtype)
-    w = clip[:, 3:4]
-    valid_w = w.squeeze(-1).abs() > 1e-6
-    ndc = clip[:, :3] / w.clamp(min=1e-6)
-    x, y, z = ndc[:, 0], ndc[:, 1], ndc[:, 2]
-    grid = torch.stack([x, y], dim=-1).reshape(1, H, W, 2)
-    valid = (
-        valid_w & torch.isfinite(x) & torch.isfinite(y) & torch.isfinite(z)
-        & (x >= -1.0) & (x <= 1.0) & (y >= -1.0) & (y <= 1.0)
-    ).reshape(H, W)
-
-    warped = F.grid_sample(
-        src_sem.float().unsqueeze(0).unsqueeze(0), grid,
-        mode="nearest", padding_mode="zeros", align_corners=False,
-    )
-    warped_sem = warped.squeeze(0).squeeze(0).long()
-    warped_sem[~valid] = 0
-    return warped_sem, valid
-
-
-@torch.no_grad()
-# [File A] Multi-view semantic warp confidence.
-def compute_warp_confidence_map(viewpoint_cam, cur_pkg, train_cams, source_path, is_mos=False, k=5):
-    """Per-pixel multi-view semantic agreement confidence in [0,1].
-
-    conf[p] = (# views agreeing with plurality label) / (# valid non-void views)
-    Returns (H, W) float32 CPU tensor, or None if coord unavailable.
-    """
-    from PIL import Image as PILImage
-    coord = cur_pkg.get("coord")
-    if coord is None:
-        return None
-    device = coord.device
-    _, H, W = coord.shape
-    sources = []
-
-    cur_sem = get_semantic_map_for_warp(viewpoint_cam, is_mos=is_mos)
-    if cur_sem is not None:
-        sources.append(cur_sem.to(device=device, dtype=torch.long))
-
-    rs_path = os.path.join(source_path, "rs_semantics", viewpoint_cam.image_name + ".png")
-    if os.path.exists(rs_path):
-        sources.append(torch.from_numpy(np.array(PILImage.open(rs_path))).to(device=device, dtype=torch.long))
-
-    nearest_ids = list(getattr(viewpoint_cam, "nearest_id", []) or [])
-    for nid in nearest_ids[:k]:
-        src_cam = train_cams[nid]
-        src_sem = get_semantic_map_for_warp(src_cam, is_mos=is_mos)
-        if src_sem is None:
-            continue
-        warped, valid = warp_semantic_from_src_to_cur_by_coord(cur_pkg, viewpoint_cam, src_cam, src_sem)
-        if warped is None:
-            continue
-        warped[~valid] = -1
-        sources.append(warped)
-
-    if not sources:
-        return None
-
-    stacked = torch.stack(sources, dim=0)               # (S, H, W) on GPU
-    valid_nonvoid = (stacked > 0)
-    N_nonvoid = valid_nonvoid.sum(dim=0).float()
-    max_cls = int(stacked.max().item()) + 1
-    if max_cls <= 1:
-        return torch.zeros(H, W, dtype=torch.float32)
-
-    stacked_clamped = stacked.clamp(min=0)
-    oh = F.one_hot(stacked_clamped, num_classes=max_cls).float()  # (S, H, W, C) on GPU
-    oh = oh * valid_nonvoid.unsqueeze(-1).float()
-    vote_counts = oh.sum(dim=0)                                    # (H, W, C)
-    plurality_votes = vote_counts[:, :, 1:].max(dim=-1).values    # (H, W)
-    conf = torch.where(
-        N_nonvoid > 0,
-        plurality_votes / N_nonvoid.clamp(min=1e-6),
-        torch.zeros_like(N_nonvoid),
-    )
-    return conf.float().cpu()
 
 
 # =====================================================================
@@ -1182,242 +1036,6 @@ def apply_instance_feature_mlp_fill(
         torch.cuda.empty_cache()
     return {"num_filled": n_filled, "num_overwritten": n_overwritten, "num_assigned_after": n_after}
 
-def apply_semantic_feature_mlp_fill(
-    gaussians,
-    num_semantic_classes,
-    sem_votes=None,
-    sem_weight_by_class=None,
-    output_dir=None,
-    fill_conf=0.55,
-    train_min_conf=0.0,
-    train_min_votes=1.0,
-    hidden_dim=128,
-    num_layers=4,
-    dropout=0.10,
-    steps=1500,
-    batch_size=8192,
-    lr=1e-3,
-    weight_decay=1e-4,
-    max_train_points=200000,
-    val_frac=0.10,
-    label_smoothing=0.02,
-    max_class_weight=10.0,
-    posenc_freqs=4,
-    infer_chunk=262144,
-):
-    """Train a per-scene MLP on voted Gaussian semantic labels and fill unlabeled Gaussians.
-
-    The model predicts classes 1..C-1 only.  Class 0 remains the reserved void/unassigned class,
-    so the default behavior is conservative: fill only semantic==0 Gaussians whose MLP confidence
-    exceeds fill_conf.
-
-    Reuses the shared instance-MLP feature family (`_build_inst_mlp_features`:
-    normalised-XYZ PE + DC colour, standardised) and `_inst_mlp_balanced_subsample`
-    so semantic and instance MLPs use the same Gaussian-level input.
-    """
-    if not hasattr(gaussians, "_semantic_dc"):
-        print("[SEM-MLP] skipped: gaussians has no _semantic_dc")
-        return {"skipped": "no_semantic_dc"}
-
-    C = int(num_semantic_classes)
-    if C <= 1:
-        print(f"[SEM-MLP] skipped: num_semantic_classes={C}")
-        return {"skipped": "num_semantic_classes<=1"}
-
-    sem = gaussians._semantic_dc[:, 0].detach().long()
-    n_g = int(sem.shape[0])
-    device = sem.device
-    valid_label = (sem > 0) & (sem < C)
-
-    vote_conf = torch.ones(n_g, device=device, dtype=torch.float32)
-    vote_total = torch.ones(n_g, device=device, dtype=torch.float32)
-    if sem_votes is not None:
-        v = sem_votes[:n_g].detach().float()
-        vote_total = v.sum(dim=1)
-        vote_top = v.max(dim=1).values if v.numel() else torch.zeros_like(vote_total)
-        vote_conf = vote_top / vote_total.clamp_min(1e-6)
-        valid_label = valid_label & (vote_total >= float(train_min_votes)) & (vote_conf >= float(train_min_conf))
-
-    train_idx_all = valid_label.nonzero(as_tuple=True)[0]
-    n_train_all = int(train_idx_all.numel())
-    if n_train_all < 32:
-        print(f"[SEM-MLP] skipped: too few training Gaussians ({n_train_all})")
-        return {"skipped": "too_few_train", "n_train": n_train_all}
-
-    labels_shifted_all = (sem - 1).clamp(min=0, max=C - 2)
-    train_idx = _inst_mlp_balanced_subsample(
-        train_idx_all, labels_shifted_all, int(max_train_points), C - 1
-    )
-    n_train = int(train_idx.numel())
-
-    print(
-        f"[SEM-MLP] building features: N={n_g}, train={n_train}/{n_train_all}, "
-        f"C={C}, fill_conf={fill_conf}"
-    )
-    # Reuse the shared instance-MLP feature builder (normalised-XYZ PE + DC colour,
-    # standardised) so semantic and instance MLPs share the same input family.
-    feat = _build_inst_mlp_features(gaussians, n_g, posenc_freqs=posenc_freqs)
-    labels_shifted = labels_shifted_all
-
-    # Train/val split.  Keep it scene-local and class-balanced; this is a transductive filler.
-    perm = torch.randperm(n_train, device=device)
-    train_idx = train_idx[perm]
-    n_val = int(max(0, min(n_train - 1, round(n_train * float(val_frac))))) if n_train > 1 else 0
-    val_idx = train_idx[:n_val] if n_val > 0 else train_idx[:0]
-    fit_idx = train_idx[n_val:] if n_val > 0 else train_idx
-    if fit_idx.numel() == 0:
-        fit_idx = train_idx
-        val_idx = train_idx[:0]
-
-    present_out = torch.zeros(C - 1, dtype=torch.bool, device=device)
-    present_out[labels_shifted[fit_idx].unique()] = True
-    if not present_out.any():
-        print("[SEM-MLP] skipped: no present classes after split")
-        return {"skipped": "no_present_classes"}
-    if int(present_out.sum().item()) < 2 and C > 2:
-        print("[SEM-MLP] skipped: fewer than two non-void classes in the training labels; "
-              "MLP completion would collapse unlabeled Gaussians to one class")
-        return {"skipped": "less_than_two_present_classes", "n_train": n_train}
-
-    counts = torch.bincount(labels_shifted[fit_idx], minlength=C - 1).float()
-    cls_weight = torch.ones(C - 1, device=device, dtype=torch.float32)
-    present_counts = counts[present_out]
-    if present_counts.numel() > 0:
-        mean_count = present_counts.mean().clamp_min(1.0)
-        cls_weight[present_out] = torch.sqrt(mean_count / counts[present_out].clamp_min(1.0))
-        cls_weight = cls_weight.clamp(max=float(max_class_weight))
-
-    model = GaussianSemanticFeatureMLP(
-        in_dim=feat.shape[1],
-        out_dim=C - 1,
-        hidden_dim=hidden_dim,
-        num_layers=num_layers,
-        dropout=dropout,
-    ).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=float(lr), weight_decay=float(weight_decay))
-
-    steps = int(steps)
-    batch_size = int(batch_size)
-    best_val_acc = None
-    last_loss = 0.0
-    with torch.enable_grad():
-        model.train()
-        for step in range(1, steps + 1):
-            if fit_idx.numel() <= batch_size:
-                batch_idx = fit_idx
-            else:
-                bsel = torch.randint(0, fit_idx.numel(), (batch_size,), device=device)
-                batch_idx = fit_idx[bsel]
-            logits = model(feat[batch_idx])
-            loss = F.cross_entropy(
-                logits,
-                labels_shifted[batch_idx],
-                weight=cls_weight,
-                label_smoothing=float(label_smoothing),
-            )
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
-            optimizer.step()
-            last_loss = float(loss.detach().item())
-
-            if step == 1 or step == steps or step % max(100, steps // 5) == 0:
-                model.eval()
-                with torch.no_grad():
-                    if val_idx.numel() > 0:
-                        vsel = val_idx
-                        if vsel.numel() > 65536:
-                            vsel = vsel[torch.randperm(vsel.numel(), device=device)[:65536]]
-                        v_logits = model(feat[vsel])
-                        v_logits[:, ~present_out] = -1e9
-                        v_pred = v_logits.argmax(dim=1)
-                        val_acc = float((v_pred == labels_shifted[vsel]).float().mean().item())
-                        best_val_acc = val_acc if best_val_acc is None else max(best_val_acc, val_acc)
-                        print(f"[SEM-MLP] step {step:04d}/{steps} loss={last_loss:.4f} val_acc={val_acc:.3f}")
-                    else:
-                        print(f"[SEM-MLP] step {step:04d}/{steps} loss={last_loss:.4f}")
-                model.train()
-
-    # Inference over all Gaussians in chunks.
-    model.eval()
-    pred = torch.zeros(n_g, dtype=torch.long, device=device)
-    conf = torch.zeros(n_g, dtype=torch.float32, device=device)
-    with torch.no_grad():
-        for start in range(0, n_g, int(infer_chunk)):
-            end = min(start + int(infer_chunk), n_g)
-            logits = model(feat[start:end])
-            logits[:, ~present_out] = -1e9
-            probs = F.softmax(logits, dim=1)
-            c, y = probs.max(dim=1)
-            pred[start:end] = y.long() + 1
-            conf[start:end] = c.float()
-
-    before_sem = sem.clone()
-    fill_mask = (before_sem == 0) & (pred > 0) & (pred < C) & (conf >= float(fill_conf))
-
-    sem_new = before_sem.clone()
-    sem_new[fill_mask] = pred[fill_mask]
-    gaussians._semantic_dc[:n_g, 0] = sem_new.to(dtype=gaussians._semantic_dc.dtype)
-
-    n_before = int((before_sem > 0).sum().item())
-    n_after = int((sem_new > 0).sum().item())
-    n_filled = int(fill_mask.sum().item())
-    n_changed = int((before_sem != sem_new).sum().item())
-    print(
-        f"[SEM-MLP] filled={n_filled}, changed={n_changed}, "
-        f"assigned {n_before}/{n_g} -> {n_after}/{n_g} "
-        f"({n_before / max(n_g,1):.1%} -> {n_after / max(n_g,1):.1%})"
-    )
-
-    # Lightweight diagnostics.
-    before_counts = torch.bincount(before_sem.clamp(0, C - 1), minlength=C).detach().cpu().tolist()
-    after_counts = torch.bincount(sem_new.clamp(0, C - 1), minlength=C).detach().cpu().tolist()
-    fill_counts = torch.bincount(pred[fill_mask].clamp(0, C - 1), minlength=C).detach().cpu().tolist() if n_filled > 0 else [0] * C
-    summary = {
-        "num_gaussians": n_g,
-        "num_semantic_classes": C,
-        "num_train_all": n_train_all,
-        "num_train_used": n_train,
-        "num_val": int(val_idx.numel()),
-        "feature_dim": int(feat.shape[1]),
-        "steps": steps,
-        "batch_size": batch_size,
-        "last_loss": last_loss,
-        "best_val_acc": best_val_acc,
-        "fill_conf": float(fill_conf),
-        "train_min_conf": float(train_min_conf),
-        "train_min_votes": float(train_min_votes),
-        "num_assigned_before": n_before,
-        "num_assigned_after": n_after,
-        "num_filled": n_filled,
-        "num_changed": n_changed,
-        "class_counts_before": before_counts,
-        "class_counts_after": after_counts,
-        "class_counts_filled": fill_counts,
-        "present_train_classes": [int(x) + 1 for x in torch.nonzero(present_out, as_tuple=True)[0].detach().cpu().tolist()],
-    }
-
-    if output_dir is not None:
-        os.makedirs(output_dir, exist_ok=True)
-        with open(os.path.join(output_dir, "semantic_mlp_fill_summary.json"), "w") as f:
-            json.dump(summary, f, indent=2)
-        rows = []
-        for cid in range(C):
-            rows.append({
-                "class_id": cid,
-                "before": int(before_counts[cid]),
-                "after": int(after_counts[cid]),
-                "filled_as_class": int(fill_counts[cid]),
-            })
-        _sv_write_csv(os.path.join(output_dir, "semantic_mlp_fill_class_counts.csv"), rows)
-        print(f"[SEM-MLP] wrote diagnostics to {output_dir}")
-
-    del feat, model, optimizer
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    return summary
-
-
 # ------------------------- File B final separation-veto merge -------------------------
 
 def _sv_safe_div(a, b, eps=1e-9):
@@ -1536,8 +1154,7 @@ def _sv_edge_score(r):
     # [SIMPLIFIED] Rank candidate merges by shape containment and view support,
     # penalized by multi-view separation evidence. The iou_union / iou_gain /
     # soft_min_frac / min_gt_frac / hub_degree terms were dropped together with
-    # their thresholds, which a leave-one-out PQ ablation on Replica+ScanNet
-    # showed to be non-binding.
+    # their thresholds.
     return (
         2.0 * float(r.get("max_min_containment", 0.0))
         + 0.05 * min(float(r.get("unique_views", 0)), 10.0)
@@ -1993,37 +1610,24 @@ def training(dataset, opt, pipe, saving_iterations=None,
              inst_global_size_norm_alpha=0.5,
              depth_of_contrib_ids=7,
              max_inst_ids=500,
-             warp_conf_k=5,
-             warp_conf_thr=0.0,
              sem_contrast_purity_thr=0.70,
              sem_contrast_margin_thr=0.15,
              sem_contrast_neg_lambda=0.50,
              inst_mlp_fill_conf=0.0,
-             inst_mlp_hidden=128,
-             inst_mlp_layers=4,
+             inst_mlp_hidden=256,
+             inst_mlp_layers=8,
              inst_mlp_dropout=0.10,
-             inst_mlp_steps=1500,
+             inst_mlp_steps=3000,
              inst_mlp_batch_size=8192,
              inst_mlp_max_train_points=1300000,
-             inst_mlp_posenc_freqs=4,
+             inst_mlp_posenc_freqs=8,
              inst_mlp_teacher_min_votes=1.0,
              inst_mlp_teacher_margin=0.30,
              inst_mlp_teacher_entropy=0.60,
              inst_mlp_protect_min_votes=1.0,
              inst_mlp_protect_margin=0.50,
              inst_mlp_protect_entropy=0.40,
-             inst_mlp_overwrite_conf=0.70,
-             sem_mlp_fill=False,
-             sem_mlp_fill_conf=0.55,
-             sem_mlp_train_min_conf=0.0,
-             sem_mlp_train_min_votes=1.0,
-             sem_mlp_hidden=128,
-             sem_mlp_layers=4,
-             sem_mlp_dropout=0.10,
-             sem_mlp_steps=1500,
-             sem_mlp_batch_size=8192,
-             sem_mlp_max_train_points=200000,
-             sem_mlp_posenc_freqs=4):
+             inst_mlp_overwrite_conf=0.70):
     # [Merged] Minimal CLI defaults are normalized here so training() can still
     # be called programmatically with omitted optional lists.
     if saving_iterations is None:
@@ -2066,11 +1670,11 @@ def training(dataset, opt, pipe, saving_iterations=None,
           f"fg_classes={fg_classes}, bg_classes={seg_data['bg_classes']}, "
           f"is_mos={is_mos}")
     print(f"[SEMANTIC] class_names={scene_class_names}")
-    # ply_dir이 지정되면 해당 ply를 로드하고 warmup 스킵
+    # If ply_dir is given, load that PLY and skip the warm-up
     if ply_dir is not None and os.path.exists(ply_dir):
         print(f"[PLY] Loading pre-trained gaussians from {ply_dir}")
         gaussians.load_ply(ply_dir)
-        # load_ply 후 버퍼 크기를 gaussian 수에 맞게 리셋
+        # After load_ply, reset the buffer sizes to the number of Gaussians
         num_pts = gaussians.get_xyz.shape[0]
         gaussians.max_radii2D = torch.zeros(num_pts, device="cuda")
         gaussians.xyz_gradient_accum = torch.zeros((num_pts, 1), device="cuda")
@@ -2151,11 +1755,6 @@ def training(dataset, opt, pipe, saving_iterations=None,
     warmup_iters      = warmup_iters_arg
     warmup_ply_saved  = (ply_dir is not None and os.path.exists(str(ply_dir)))
 
-    # =====================================================================
-    # Output directories
-    # =====================================================================
-    os.makedirs(os.path.join(scene.model_path, "save_img"), exist_ok=True)
-
     for iteration in range(first_iter, opt.iterations + 1):
         if network_gui.conn is None:
             network_gui.try_connect()
@@ -2188,9 +1787,6 @@ def training(dataset, opt, pipe, saving_iterations=None,
 
         root_viewpoint_stack = scene.getTrainCameras()
         if not viewpoint_stack:
-            opacities = gaussians.get_opacity.squeeze()
-            _ = torch.quantile(opacities, 0.6)
-
             viewpoint_stack = root_viewpoint_stack.copy()
 
             # Save PLY at warmup completion (once)
@@ -2221,23 +1817,11 @@ def training(dataset, opt, pipe, saving_iterations=None,
                     sem_weight_by_class = torch.zeros(
                         N_g, num_semantic_classes, dtype=torch.float32, device="cuda"
                     )
-                    # Raw positive evidence used for diagnostics, minimum-evidence
-                    # filtering, and boundary-straddling ratio.
-                    sem_conf_by_class = torch.zeros(
-                        N_g, num_semantic_classes, dtype=torch.float32, device="cuda"
-                    )
-                    # Contrastive semantic score used for assignment when no warp
-                    # confidence exists for a Gaussian. Can contain negative values.
+                    # Contrastive semantic score used for assignment. Can contain
+                    # negative values.
                     sem_score_by_class = torch.zeros(
                         N_g, num_semantic_classes, dtype=torch.float32, device="cuda"
                     )
-                    # Positive support for confidence-weighted contrastive score.
-                    # We cannot use sem_conf_by_class.sum() because contrastive
-                    # penalties can make the summed score small or negative.
-                    sem_conf_support = torch.zeros(
-                        N_g, dtype=torch.float32, device="cuda"
-                    )
-
                     sem_iter_count = 0
                     sem_start_multi_view = True
 
@@ -2330,7 +1914,7 @@ def training(dataset, opt, pipe, saving_iterations=None,
             _no_grad_ctx.__enter__()
 
         pkg = render(viewpoint_cam, gaussians, pipe, background,
-                     require_coord=(use_normal or sem_voting_active),
+                     require_coord=use_normal,
                      require_depth=use_normal,
                      num_obj_slots=dataset.num_obj_slots,
                      num_median_slots=dataset.num_median_slots)
@@ -2364,7 +1948,7 @@ def training(dataset, opt, pipe, saving_iterations=None,
         # being accumulated (no densification to compensate for drift).
         sem_voting_active = sem_start_multi_view and sem_iter_count < SEM_NUM_ITERS
         if sem_voting_active:
-            skip_backward = True  # voting 중: backward 자체를 skip하여 GPU 메모리 절약
+            skip_backward = True  # During voting: skip backward entirely to save GPU memory
 
         # ===================== SEMANTIC ASSIGNMENT (merged voting) =====================
         # Placed BEFORE the semantic loss block so that the relabel step can
@@ -2407,29 +1991,11 @@ def training(dataset, opt, pipe, saving_iterations=None,
                 flat_opacity = opacities[flat_cids.clamp(min=0)]          # (k_use*H*W,)
                 opacity_ok = flat_opacity >= 0.005
 
-                # Warp confidence: lazy compute once per camera per epoch
-                if warp_conf_k > 0 and "warp_conf" not in viewpoint_cam.__dict__:
-                    _train_cams = scene.getTrainCameras()
-                    viewpoint_cam.__dict__["warp_conf"] = compute_warp_confidence_map(
-                        viewpoint_cam, pkg, _train_cams, dataset.source_path,
-                        is_mos=is_mos, k=warp_conf_k,
-                    )
-
-                _warp_conf = viewpoint_cam.__dict__.get("warp_conf")
-                if _warp_conf is not None:
-                    _wc = _warp_conf.cuda()
-                    if warp_conf_thr > 0.0:
-                        _wc = _wc * (_wc >= warp_conf_thr).float()
-                    flat_conf = _wc.unsqueeze(0).expand(k_use, -1, -1).reshape(-1)
-                else:
-                    flat_conf = None
-
                 N_g_cur = gaussians.get_xyz.shape[0]
                 valid = (flat_cids >= 0) & (flat_cids < N_g_cur) & (flat_sem > 0) & opacity_ok
                 g_ids = flat_cids[valid]
                 s_ids = flat_sem[valid].clamp(0, num_semantic_classes - 1)
                 w_ids = flat_wts[valid]
-                c_ids = flat_conf[valid] if flat_conf is not None else None
 
                 # --------------------------------------------------------------
                 # Per-view contrastive semantic voting.
@@ -2446,9 +2012,8 @@ def training(dataset, opt, pipe, saving_iterations=None,
                 # in this view.
                 #
                 # sem_weight_by_class remains non-negative raw evidence for
-                # diagnostics / boundary filtering. sem_score_by_class and
-                # sem_conf_by_class are contrastive assignment scores and can
-                # contain negative values.
+                # diagnostics / boundary filtering. sem_score_by_class is the
+                # contrastive assignment score and can contain negative values.
                 # --------------------------------------------------------------
                 if g_ids.numel() > 0:
                     flat_idx = g_ids * num_semantic_classes + s_ids
@@ -2459,15 +2024,6 @@ def training(dataset, opt, pipe, saving_iterations=None,
                         dtype=torch.float32, device=g_ids.device
                     )
                     view_gc.reshape(-1).scatter_add_(0, flat_idx, w_ids.float())
-
-                    # Optional warp-confidence-weighted per-view evidence.
-                    if c_ids is not None:
-                        view_gc_conf = torch.zeros_like(view_gc)
-                        view_gc_conf.reshape(-1).scatter_add_(
-                            0, flat_idx, (w_ids * c_ids).float()
-                        )
-                    else:
-                        view_gc_conf = None
 
                     total_g = view_gc.sum(dim=1)
                     if num_semantic_classes >= 2:
@@ -2507,14 +2063,6 @@ def training(dataset, opt, pipe, saving_iterations=None,
                         score_delta[rows, kept_top1] = kept_gc[rows, kept_top1]
                         sem_score_by_class[kept_g] += score_delta
 
-                        if view_gc_conf is not None:
-                            kept_gc_conf = view_gc_conf[kept_g]
-                            conf_delta = -sem_contrast_neg_lambda * kept_gc_conf
-                            conf_delta[rows, kept_top1] = kept_gc_conf[rows, kept_top1]
-                            sem_conf_by_class[kept_g] += conf_delta
-                            sem_conf_support[kept_g] += kept_gc_conf[rows, kept_top1].clamp(min=0.0)
-                            del kept_gc_conf, conf_delta
-
                         del kept_gc, kept_top1, rows, score_delta
 
                     if iteration % 500 == 0:
@@ -2532,17 +2080,11 @@ def training(dataset, opt, pipe, saving_iterations=None,
 
                     del flat_idx, view_gc, total_g, top1_vals, top2_vals_only
                     del top1_cls, purity, margin, keep_g, kept_g
-                    if view_gc_conf is not None:
-                        del view_gc_conf
-                    if c_ids is not None:
-                        del c_ids
 
                 # Free voting intermediates to prevent GPU memory accumulation
                 del flat_cids, flat_wts, flat_sem, flat_opacity, opacity_ok
                 del valid, g_ids, s_ids, w_ids, cids_v, wts_v, gt_expanded
                 del gt_sem_eroded, vote_gt
-                if flat_conf is not None:
-                    del flat_conf
                 try:
                     del flat_idx
                 except NameError:
@@ -2553,17 +2095,7 @@ def training(dataset, opt, pipe, saving_iterations=None,
             N_g_cur = sem_weight_by_class.shape[0]
 
             # --- Argmax assignment ---
-            # Primary: confidence-weighted contrastive score.
-            # Fallback: plain contrastive score for Gaussians with no warp
-            # confidence support. sem_conf_by_class / sem_score_by_class can
-            # contain negative values, so has_conf is based on a separate
-            # positive-support vector, not on summed score.
-            has_conf = sem_conf_support > 0
-            assign_scores = sem_score_by_class.clone()
-            assign_scores[has_conf] = sem_conf_by_class[has_conf]
-            assigned = assign_scores.argmax(dim=1)
-            n_conf_used  = int(has_conf.sum().item())
-            n_fallback   = int((~has_conf).sum().item())
+            assigned = sem_score_by_class.argmax(dim=1)
 
             # Minimum-evidence filter (uses weight buffer for threshold).
             max_v, _ = sem_weight_by_class.max(dim=1)
@@ -2599,32 +2131,10 @@ def training(dataset, opt, pipe, saving_iterations=None,
             n_assigned = int((assigned > 0).sum().item())
             print(f"[SEM iter={sem_iter_count}] "
                   f"Case1={n_case1}, Case2={n_case2}, unvoted={n_case3}, "
-                  f"assigned={n_assigned}/{N_g_cur} "
-                  f"conf_used={n_conf_used} fallback={n_fallback}")
+                  f"assigned={n_assigned}/{N_g_cur}")
 
             sem_iter_count += 1
             print(f"[SEMANTIC] All {SEM_NUM_ITERS} semantic iterations complete.")
-            if sem_mlp_fill and not skip_semantic:
-                sem_mlp_out_dir = os.path.join(scene.model_path, "semantic_mlp_fill")
-                apply_semantic_feature_mlp_fill(
-                    gaussians=gaussians,
-                    num_semantic_classes=num_semantic_classes,
-                    sem_votes=sem_weight_by_class,
-                    sem_weight_by_class=sem_weight_by_class,
-                    output_dir=sem_mlp_out_dir,
-                    fill_conf=sem_mlp_fill_conf,
-                    train_min_conf=sem_mlp_train_min_conf,
-                    train_min_votes=sem_mlp_train_min_votes,
-                    hidden_dim=sem_mlp_hidden,
-                    num_layers=sem_mlp_layers,
-                    dropout=sem_mlp_dropout,
-                    steps=sem_mlp_steps,
-                    batch_size=sem_mlp_batch_size,
-                    lr=1e-3,
-                    weight_decay=1e-4,
-                    max_train_points=sem_mlp_max_train_points,
-                    posenc_freqs=sem_mlp_posenc_freqs,
-                )
 
 
         # Close the no_grad context opened for voting BEFORE the sem_loss
@@ -2668,27 +2178,6 @@ def training(dataset, opt, pipe, saving_iterations=None,
 
         sem_busy = sem_start_multi_view and sem_iter_count < SEM_NUM_ITERS
 
-        # Debug mask saving (semantic prediction — per iteration)
-        if sem_start_multi_view and not sem_voting_active and iteration % 500 == 0:
-            sem_save_dir = os.path.join(scene.model_path, "semantic_map")
-            os.makedirs(sem_save_dir, exist_ok=True)
-            sem_pred = get_semantic_pred(gaussians, slot_gaussian_idx, slot_weights)
-            gt_sem_dbg, original_gt_sem_dbg = get_camera_semantic_maps(viewpoint_cam)
-            if gt_sem_dbg is not None:
-                gt_sem_dbg = gt_sem_dbg.cuda()
-                original_gt_sem_dbg = original_gt_sem_dbg.cuda()
-
-                sem_pred_rgb = visualize_obj(sem_pred.cpu().numpy().astype(np.int64))
-                gt_sem_rgb = visualize_obj(gt_sem_dbg.cpu().numpy().astype(np.int64))
-                torchvision.utils.save_image(
-                    torch.from_numpy(sem_pred_rgb).permute(2, 0, 1).float() / 255.0,
-                    os.path.join(sem_save_dir, f"sem_pred_{iteration:05d}_v{view_id:04d}.png")
-                )
-                torchvision.utils.save_image(
-                    torch.from_numpy(gt_sem_rgb).permute(2, 0, 1).float() / 255.0,
-                    os.path.join(sem_save_dir, f"sem_gt_{iteration:05d}_v{view_id:04d}.png")
-                )
-
         # ===================== INSTANCE ASSIGNMENT =====================
         if inst_start_multi_view:
             gt_obj = get_camera_instance_maps(viewpoint_cam)
@@ -2698,7 +2187,6 @@ def training(dataset, opt, pipe, saving_iterations=None,
             # 1) Current prediction -> relabel GT for cross-view consistency
             # ------------------------------------------------------------------
             pred_inst = get_instance_pred(gaussians, slot_gaussian_idx, slot_weights)
-            original_gt_obj = gt_obj.clone()  # save before relabeling
 
             # [Decision D6 / File B] No committed-map path: relabel each view
             # independently, then store the refined pseudo-GT back on the camera.
@@ -2707,44 +2195,6 @@ def training(dataset, opt, pipe, saving_iterations=None,
             # else:
             gt_obj = relabel_gt_instance_by_pred(gt_obj, pred_inst)
             viewpoint_cam.__dict__['instances'] = gt_obj.cpu()
-
-            # Save 4-panel visualization every 100 steps (after relabeling)
-            if iteration % 100 == 0:
-                from PIL import Image as PILImage, ImageDraw, ImageFont
-                inst_save_dir = os.path.join(scene.model_path, "instance_map")
-                os.makedirs(inst_save_dir, exist_ok=True)
-
-                real_gt_np = load_real_gt_instance(dataset.source_path, viewpoint_cam.image_name, pred_inst.shape, is_mos)
-
-                panel1 = visualize_obj(pred_inst.cpu().numpy().astype(np.int64))
-                panel2 = visualize_obj(original_gt_obj.cpu().numpy().astype(np.int64))
-                panel3 = visualize_obj(gt_obj.cpu().numpy().astype(np.int64))
-                panel4 = visualize_obj(real_gt_np)
-
-                try:
-                    _font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 18)
-                except Exception:
-                    _font = ImageFont.load_default()
-
-                def _add_title(panel_np, title):
-                    H, W, _ = panel_np.shape
-                    title_h = 28
-                    img = PILImage.new('RGB', (W, H + title_h), (30, 30, 30))
-                    img.paste(PILImage.fromarray(panel_np), (0, title_h))
-                    ImageDraw.Draw(img).text((4, 4), title, fill=(255, 220, 50), font=_font)
-                    return np.array(img, dtype=np.uint8)
-
-                panels = [
-                    _add_title(panel1, f"[voting#{inst_iter_count}] pred_inst"),
-                    _add_title(panel2, f"[voting#{inst_iter_count}] pseudo-GT (detic)"),
-                    _add_title(panel3, f"[voting#{inst_iter_count}] relabeled-GT"),
-                    _add_title(panel4, f"[voting#{inst_iter_count}] real-GT (MOS)"),
-                ]
-                concat = np.concatenate(panels, axis=1)
-                torchvision.utils.save_image(
-                    torch.from_numpy(concat).permute(2, 0, 1).float() / 255.0,
-                    os.path.join(inst_save_dir, f"inst_{iteration:05d}_v{view_id:04d}.png")
-                )
 
             # ------------------------------------------------------------------
             # 2) Accumulate Gaussian-level instance votes / weights
@@ -2766,7 +2216,7 @@ def training(dataset, opt, pipe, saving_iterations=None,
                 valid = (
                     (cids_v >= 0) &
                     (cids_v < N_g_cur) &
-                    (inst_gt_flat >= 0) &   # [experiment] global voting에 background(0)도 투표/할당 참여
+                    (inst_gt_flat >= 0) &   # [experiment] background (0) also votes / is assigned in global voting
                     opacity_ok &
                     label_ok
                 )
@@ -2797,15 +2247,15 @@ def training(dataset, opt, pipe, saving_iterations=None,
                     all_cams_local = scene.getTrainCameras()
                     cam_list_local = list(all_cams_local)
 
-                    # original pseudo GT 저장 (fallback용)
+                    # Keep the original pseudo GT (for fallback)
 
                     while inst_iter_count < local_voting_epochs:
                         print(f"[INST iter={inst_iter_count}] Local voting: {len(cam_list_local)} anchor views")
                         with torch.no_grad():
-                            # Gaussian당 Step2 최고 confidence 추적 (anchor 간 비교용)
+                            # Track the best Step-2 confidence per Gaussian (compared across anchors)
                             local_confidence = torch.zeros(N_g_cur, dtype=torch.float32, device="cuda")
 
-                            # greedy nearest-neighbor: 현재 anchor에서 가장 가까운 미방문 카메라 순서
+                            # greedy nearest-neighbour: visit the closest unvisited camera from the current anchor next
                             centers = torch.stack([
                                 cam.camera_center.detach().cpu()
                                 for cam in cam_list_local
@@ -2830,7 +2280,7 @@ def training(dataset, opt, pipe, saving_iterations=None,
                                 local_indices = [idx for idx in local_indices if 0 <= idx < len(cam_list_local)]
                                 local_cams = [cam_list_local[idx] for idx in local_indices]
 
-                                # 렌더링 한 번만 수행, gaussian_ids/wts도 보존 (pass2 relabeling용)
+                                # Render only once and keep gaussian_ids/wts (for the pass-2 relabeling)
                                 render_cache = []
                                 for lcam in local_cams:
                                     lpkg = render(lcam, gaussians, pipe, background,
@@ -2890,14 +2340,14 @@ def training(dataset, opt, pipe, saving_iterations=None,
                                     tie_mask = top2[:, 0] == top2[:, 1]
                                     assigned[tie_mask] = 0
                                     if only_unassigned:
-                                        # ID가 이미 있는 Gaussian은 건드리지 않음
+                                        # Leave Gaussians that already have an ID untouched
                                         assigned[old_ids > 0] = old_ids[old_ids > 0]
                                     elif use_confidence:
-                                        # confidence 비교: 이전 anchor보다 득표수가 많을 때만 교체.
-                                        # [size-norm] 큰 instance일수록 total_w가 커지는 편향을 줄이기 위해,
-                                        # 각 Gaussian이 향하는 후보 instance의 3D 크기(=그 id를 argmax로
-                                        # 고른 Gaussian 개수)로 total_w를 정규화한다. 작은 instance가 절대
-                                        # 득표량이 적어도 confidence 경쟁에서 밀려 사라지지 않게 한다.
+                                        # Confidence comparison: replace only when the vote is larger than at a previous anchor.
+                                        # [size-norm] To reduce the bias of larger instances getting larger total_w,
+                                        # normalise total_w by the 3D size of the candidate instance each Gaussian points to
+                                        # (= number of Gaussians whose argmax is that id), so that a small instance with
+                                        # fewer absolute votes does not lose the confidence competition and vanish.
                                         if inst_local_size_norm:
                                             inst_count = torch.bincount(cand_compact, minlength=n_cls).float()
                                             size_per_g = inst_count[cand_compact].clamp(min=1.0)
@@ -2906,10 +2356,10 @@ def training(dataset, opt, pipe, saving_iterations=None,
                                             conf = total_w
                                         gate_pass = conf > local_confidence
                                         if use_gate:
-                                            # 절대 최소 득표량 floor는 raw total_w 기준 유지(노이즈 차단).
+                                            # The absolute minimum-vote floor stays on the raw total_w (filters noise).
                                             gate_pass = gate_pass & (total_w >= local_gate_min_weight_val)
                                         assigned[~gate_pass] = old_ids[~gate_pass]
-                                        # confidence 업데이트(비교 일관성을 위해 정규화된 값으로 저장)
+                                        # Update confidence (store the normalised value so comparisons stay consistent)
                                         local_confidence[gate_pass] = conf[gate_pass]
                                     elif use_gate:
                                         assigned[total_w < local_gate_min_weight_val] = old_ids[total_w < local_gate_min_weight_val]
@@ -2944,11 +2394,9 @@ def training(dataset, opt, pipe, saving_iterations=None,
                                 # --- Step 2: nearest views only, relabel with step1 IDs, gate ---
                                 if len(render_cache) > 1:
                                     nearest_p2 = []
-                                    _vis_pred_panels = []
                                     for r in render_cache[1:]:
                                         lpred_inst = get_instance_pred(gaussians, r['gaussian_ids'], r['gaussian_wts'])
                                         lgt_obj = get_camera_instance_maps(r['cam']).cuda()
-                                        _vis_pred_panels.append(lpred_inst.cpu().numpy().astype(np.int64))
                                         lgt_obj = relabel_gt_instance_by_pred_local(lgt_obj, lpred_inst)
                                         nearest_p2.append((r['median_ids'], r['median_wts'], lgt_obj))
                                         del lpred_inst
@@ -2959,10 +2407,10 @@ def training(dataset, opt, pipe, saving_iterations=None,
                                     del nearest_p2
 
                                 else:
-                                    # nearest view 없음 → step1 rollback
+                                    # No nearest view -> roll back step 1
                                     gaussians._instance_dc = pre_local_dc.clone()
 
-                                # --- Step 3: pseudo GT 교체 ---
+                                # --- Step 3: replace the pseudo GT ---
                                 for r in render_cache:
                                     lpred_inst = get_instance_pred(gaussians, r['gaussian_ids'], r['gaussian_wts'])
                                     lgt_obj = get_camera_instance_maps(r['cam']).cuda()
@@ -2974,41 +2422,6 @@ def training(dataset, opt, pipe, saving_iterations=None,
 
                                 if li % 50 == 0:
                                     torch.cuda.empty_cache()
-                                    from PIL import Image as PILImage, ImageDraw, ImageFont
-                                    lvis_dir = os.path.join(scene.model_path, "instance_map_local")
-                                    os.makedirs(lvis_dir, exist_ok=True)
-                                    try:
-                                        _lfont = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 18)
-                                    except Exception:
-                                        _lfont = ImageFont.load_default()
-
-                                    def _ltitle(arr, title):
-                                        H_, W_, _ = arr.shape
-                                        img = PILImage.new('RGB', (W_, H_ + 28), (30, 30, 30))
-                                        img.paste(PILImage.fromarray(arr), (0, 28))
-                                        ImageDraw.Draw(img).text((4, 4), title, fill=(255, 220, 50), font=_lfont)
-                                        return np.array(img, dtype=np.uint8)
-
-                                    with torch.no_grad():
-                                        avis_pkg = render(anchor_cam, gaussians, pipe, background,
-                                                          num_obj_slots=dataset.num_obj_slots,
-                                                          num_median_slots=dataset.num_median_slots)
-                                        anchor_pred = get_instance_pred(gaussians, avis_pkg["gaussian_ids"], avis_pkg["gaussian_weights"])
-                                        del avis_pkg
-                                    anchor_detic = get_camera_instance_maps(anchor_cam).cuda()
-                                    real_gt_np = load_real_gt_instance(dataset.source_path, anchor_cam.image_name, anchor_pred.shape, is_mos)
-
-                                    lp1 = _ltitle(visualize_obj(anchor_pred.cpu().numpy().astype(np.int64)),
-                                                  f"[local#{inst_iter_count} anchor#{li}] pred_inst")
-                                    lp2 = _ltitle(visualize_obj(anchor_detic.cpu().numpy().astype(np.int64)),
-                                                  f"[local#{inst_iter_count} anchor#{li}] pseudo-GT")
-                                    lp3 = _ltitle(visualize_obj(real_gt_np),
-                                                  f"[local#{inst_iter_count} anchor#{li}] real-GT")
-                                    lconcat = np.concatenate([lp1, lp2, lp3], axis=1)
-                                    torchvision.utils.save_image(
-                                        torch.from_numpy(lconcat).permute(2, 0, 1).float() / 255.0,
-                                        os.path.join(lvis_dir, f"epoch{inst_iter_count:02d}_anchor{li:04d}.png")
-                                    )
 
                         assigned = gaussians._instance_dc[:N_g_cur, 0].long()
                         n_assigned = int((assigned > 0).sum().item())
@@ -3019,7 +2432,7 @@ def training(dataset, opt, pipe, saving_iterations=None,
 
                     assigned = gaussians._instance_dc[:N_g_cur, 0].long()
 
-                    # local voting 중 교체된 pseudo GT를 original로 복원
+                    # Restore the pseudo GT replaced during local voting to the original
 
                 else:
                     # -------------------------------------------------------
@@ -3061,13 +2474,13 @@ def training(dataset, opt, pipe, saving_iterations=None,
                                 print(f"[BOOTSTRAP STEP 3] Random-filled {n_unassigned_s3} "
                                       f"unassigned FG Gaussians into _instance_dc")
 
-                    # [size-norm] 큰 instance일수록 더 많은 표를 받아 작은 instance를
-                    # 흡수하는 편향을 줄인다. argmax 직전에 각 instance column을 그
-                    # instance의 3D 크기(=raw argmax로 그 id를 고른 Gaussian 수)로 나눠
-                    # 작은 id의 표를 상대적으로 보존한다. id 0(배경/미할당)은 정규화에서
-                    # 제외(divisor=1)하여 FG 쪽으로 끌려가지 않게 한다.
-                    # 메모리: inst_weight(N_g x C)의 전체 복사본을 만들면 큰 씬(garden 등)에서
-                    # OOM이 나므로, 정규화는 행(Gaussian) 청크 단위로 argmax/tie만 계산한다.
+                    # [size-norm] Reduce the bias of larger instances receiving more votes and
+                    # absorbing small ones. Right before the argmax, divide each instance column by
+                    # that instance's 3D size (= number of Gaussians whose raw argmax is that id)
+                    # to relatively preserve the votes of small ids. id 0 (background/unassigned)
+                    # is excluded (divisor=1) so it is not pulled towards FG.
+                    # Memory: a full copy of inst_weight (N_g x C) runs out of memory on large scenes
+                    # (e.g. garden), so the normalisation computes only argmax/ties in row (Gaussian) chunks.
                     use_size_norm = inst_local_size_norm and float(inst_global_size_norm_alpha) != 0.0
                     if use_size_norm:
                         raw_assigned = inst_weight.argmax(dim=1)
@@ -3090,14 +2503,14 @@ def training(dataset, opt, pipe, saving_iterations=None,
                             del w_chunk, t2
                         del inv
                     else:
-                        # size-norm off(또는 alpha=0): 원본 동작, 전체 복사 없음.
+                        # size-norm off (or alpha=0): original behaviour, no full copy.
                         assigned = inst_weight.argmax(dim=1)
                         # Exclude ties: if two or more IDs share the max vote, leave unassigned
                         top2 = inst_weight.topk(2, dim=1).values
                         tie_mask = top2[:, 0] == top2[:, 1]
                     assigned[tie_mask] = 0
 
-                    # total_w / vote 통계는 raw inst_weight 기준 유지(MLP teacher/protect·fallback용).
+                    # total_w / vote statistics stay on the raw inst_weight (for MLP teacher/protect and fallback).
                     total_w = inst_weight.sum(dim=1)
                     vote_total_stats, vote_margin_stats, vote_entropy_stats, _vote_top1_stats = compute_instance_vote_refine_stats(inst_weight)
 
@@ -3131,9 +2544,9 @@ def training(dataset, opt, pipe, saving_iterations=None,
                         # 4-1) Restore weight argmax for FG Gaussians with weight and low entropy.
                         fallback_raw = unassigned_fg & (total_w > 0)
                         if fallback_raw.any():
-                            # 메모리: w_fb=inst_weight[fallback](M x C)와 그 파생 임시들이
-                            # 큰 씬(garden 등)에서 OOM을 낸다. fallback 대상 행을 청크로
-                            # 나눠 low-entropy argmax 복원을 수행한다(수학적으로 동일).
+                            # Memory: w_fb=inst_weight[fallback] (M x C) and the temporaries derived from it
+                            # run out of memory on large scenes (e.g. garden). Split the fallback rows into chunks
+                            # and restore the low-entropy argmax chunk by chunk (mathematically identical).
                             fb_idx = fallback_raw.nonzero(as_tuple=True)[0]
                             row_chunk = 262144
                             for s in range(0, fb_idx.numel(), row_chunk):
@@ -3379,49 +2792,6 @@ def training(dataset, opt, pipe, saving_iterations=None,
             if iteration == opt.iterations:
                 progress_bar.close()
 
-            if (iteration % 500 == 0 or iteration == 33001) and not sem_voting_active:
-                def _label_to_tensor(label_map):
-                    if label_map is None:
-                        H, W = gt_image.shape[-2], gt_image.shape[-1]
-                        return torch.zeros(3, H, W)
-                    arr = label_map.cpu().numpy() if isinstance(label_map, torch.Tensor) else np.asarray(label_map)
-                    if arr.ndim > 2:
-                        arr = arr[0]
-                    rgb = visualize_obj(arr.astype(np.int32))
-                    return torch.from_numpy(rgb).permute(2, 0, 1).float() / 255.0
-
-                gt_sem_raw = getattr(viewpoint_cam, "semantics", None)
-                gt_inst_raw = getattr(viewpoint_cam, "instances", None)
-                if gt_inst_raw is None:
-                    gt_inst_raw = getattr(viewpoint_cam, "objects", None)
-
-                _sid = slot_gaussian_idx.detach()
-                _sw  = slot_weights.detach()
-                if int(gaussians.get_semantic.max().item()) > 0:
-                    pred_sem_t = _label_to_tensor(
-                        get_semantic_pred(gaussians, _sid, _sw)
-                    )
-                else:
-                    coverage = _sw.max(dim=0).values.cpu().clamp(0, 1)
-                    pred_sem_t = coverage.unsqueeze(0).expand(3, -1, -1)
-                pred_inst = get_instance_pred(gaussians, _sid, _sw)
-
-                grid = torchvision.utils.make_grid(
-                    torch.stack([
-                        gt_image.cpu().clamp(0, 1),
-                        _label_to_tensor(gt_sem_raw),
-                        _label_to_tensor(gt_inst_raw),
-                        image.detach().cpu().clamp(0, 1),
-                        pred_sem_t.cpu(),
-                        _label_to_tensor(pred_inst),
-                    ]),
-                    nrow=3, padding=4, pad_value=1.0,
-                )
-                torchvision.utils.save_image(
-                    grid,
-                    os.path.join(scene.model_path, f"save_img/grid_{iteration:05d}.png")
-                )
-
             if iteration in saving_iterations:
                 print(f"\n[ITER {iteration}] Saving Gaussians")
                 scene.save(iteration)
@@ -3476,17 +2846,11 @@ if __name__ == "__main__":
     pp = PipelineParams(parser)
 
     # [Minimal CLI] Keep only controls needed by the selected merged algorithms.
-    parser.add_argument("--warmup_iters", type=int, default=30000,
-                        help="Stage-1 duration before multi-view assignment starts.")
     parser.add_argument("--ply_dir", type=str, default=None,
                         help="Path to pre-trained PLY. If set, skip warmup and load this file.")
     parser.add_argument("--eval_iterations", nargs="+", type=int, default=[],
                         help="Iterations at which to run PSNR/SSIM/LPIPS evaluation.")
     # File A contrastive semantic voting / semantic loss controls.
-    parser.add_argument("--warp_conf_k", type=int, default=5,
-                        help="Number of nearest views to warp for semantic confidence; 0 disables warp confidence.")
-    parser.add_argument("--warp_conf_thr", type=float, default=0.0,
-                        help="Zero out warp confidence below this threshold.")
     parser.add_argument("--sem_contrast_purity_thr", type=float, default=0.70,
                         help="Keep per-view semantic votes only when top1/total evidence exceeds this purity.")
     parser.add_argument("--sem_contrast_margin_thr", type=float, default=0.15,
@@ -3499,8 +2863,6 @@ if __name__ == "__main__":
                         help="Total number of instance voting epochs: local + global.")
     parser.add_argument("--local_voting_epochs", type=int, default=0,
                         help="Number of staged local voting epochs before global voting.")
-    parser.add_argument("--local_gate_min_weight_val", type=float, default=1.0,
-                        help="Staged local voting keeps a Gaussian's previous ID when its total vote weight is below this.")
     parser.add_argument("--inst_local_size_norm", action="store_true", default=False,
                         help="In local voting, normalize confidence by candidate instance 3D size "
                              "(# Gaussians choosing that id) so small instances are not absorbed by large ones.")
@@ -3527,52 +2889,11 @@ if __name__ == "__main__":
                         help="Existing positive IDs with vote margin above this threshold are protected from MLP overwrite.")
     parser.add_argument("--inst_mlp_protect_entropy", type=float, default=0.40,
                         help="Existing positive IDs with vote entropy below this threshold are protected from MLP overwrite.")
-    parser.add_argument("--inst_mlp_hidden", type=int, default=256,
-                        help="Hidden dimension for the instance MLP.")
-    parser.add_argument("--inst_mlp_layers", type=int, default=8,
-                        help="Number of hidden layers for the instance MLP.")
-    parser.add_argument("--inst_mlp_dropout", type=float, default=0.10,
-                        help="Dropout for the instance MLP.")
-    parser.add_argument("--inst_mlp_steps", type=int, default=3000,
-                        help="Mini-batch optimisation steps for the instance MLP.")
-    parser.add_argument("--inst_mlp_batch_size", type=int, default=8192,
-                        help="Mini-batch size for the instance MLP.")
-    parser.add_argument("--inst_mlp_max_train_points", type=int, default=1300000,
-                        help="Class-balanced cap on teacher Gaussians used for MLP training.")
-    parser.add_argument("--inst_mlp_posenc_freqs", type=int, default=8,
-                        help="Fourier positional-encoding frequencies for XYZ in the instance MLP; colour input is _features_dc only.")
     parser.add_argument("--inst_min_gaussians", type=int, default=0,
                         help="Remove IDs with fewer than this many Gaussians each instance epoch.")
-    # File B final separation-veto merge. D11 selected default ON.
-    parser.add_argument("--no_inst_final_sep_merge", action="store_true", default=False,
-                        help="Disable File B final separation-veto merge. It is enabled by default.")
+    # File B final separation-veto merge (always on).
     parser.add_argument("--inst_final_sep_merge_max_sep_ratio", type=float, default=0.30)
-    parser.add_argument("--inst_final_sep_merge_max_diff_cc_ratio", type=float, default=0.25)
     parser.add_argument("--inst_final_sep_merge_containment", type=float, default=0.80)
-
-    # Semantic MLP fill — fills sem==0 Gaussians after semantic voting completes.
-    parser.add_argument("--sem_mlp_fill", action="store_true", default=False,
-                        help="Train a per-scene semantic MLP after voting and fill unlabeled Gaussians.")
-    parser.add_argument("--sem_mlp_fill_conf", type=float, default=0.55,
-                        help="Minimum softmax confidence to assign a semantic class (0=argmax).")
-    parser.add_argument("--sem_mlp_train_min_conf", type=float, default=0.0,
-                        help="Minimum per-Gaussian vote confidence to be used as a teacher.")
-    parser.add_argument("--sem_mlp_train_min_votes", type=float, default=1.0,
-                        help="Minimum total vote weight to be used as a teacher.")
-    parser.add_argument("--sem_mlp_hidden", type=int, default=128,
-                        help="Hidden dimension for the semantic MLP.")
-    parser.add_argument("--sem_mlp_layers", type=int, default=4,
-                        help="Number of hidden layers for the semantic MLP.")
-    parser.add_argument("--sem_mlp_dropout", type=float, default=0.10,
-                        help="Dropout for the semantic MLP.")
-    parser.add_argument("--sem_mlp_steps", type=int, default=1500,
-                        help="Mini-batch optimisation steps for the semantic MLP.")
-    parser.add_argument("--sem_mlp_batch_size", type=int, default=8192,
-                        help="Mini-batch size for the semantic MLP.")
-    parser.add_argument("--sem_mlp_max_train_points", type=int, default=200000,
-                        help="Class-balanced cap on teacher Gaussians for semantic MLP training.")
-    parser.add_argument("--sem_mlp_posenc_freqs", type=int, default=4,
-                        help="Fourier positional-encoding frequencies for the semantic MLP.")
 
     # Precomputed instance maps.
     parser.add_argument("--precomputed_instance_maps_dir", type=str, default=None,
@@ -3587,10 +2908,6 @@ if __name__ == "__main__":
 
     parser.add_argument("--seed", type=int, default=42,
                         help="Random seed for reproducibility.")
-    parser.add_argument("--max_inst_ids", type=int, default=500,
-                        help="Cap on distinct instance IDs during voting (OOM safety). When the "
-                             "assignment has more IDs, the smallest-by-Gaussian-count IDs are "
-                             "zeroed (re-filled by the INST-MLP). 0 disables the cap.")
 
 
     args = parser.parse_args(sys.argv[1:])
@@ -3616,36 +2933,22 @@ if __name__ == "__main__":
         checkpoint=None,
         debug_from=-1,
         ply_dir=args.ply_dir,
-        warmup_iters_arg=args.warmup_iters,
         eval_iterations=args.eval_iterations,
         precomputed_instance_dir=args.precomputed_instance_maps_dir,
         skip_semantic=args.skip_semantic,
-        inst_final_sep_merge=not args.no_inst_final_sep_merge,
         inst_final_sep_merge_max_sep_ratio=args.inst_final_sep_merge_max_sep_ratio,
-        inst_final_sep_merge_max_diff_cc_ratio=args.inst_final_sep_merge_max_diff_cc_ratio,
         inst_final_sep_merge_containment=args.inst_final_sep_merge_containment,
         inst_min_gaussians=args.inst_min_gaussians,
         inst_num_iters=args.inst_num_iters,
         local_voting_epochs=args.local_voting_epochs,
-        local_gate_min_weight_val=args.local_gate_min_weight_val,
         inst_local_size_norm=args.inst_local_size_norm,
         inst_local_size_norm_alpha=args.inst_local_size_norm_alpha,
         inst_global_size_norm_alpha=args.inst_global_size_norm_alpha,
         depth_of_contrib_ids=args.depth_of_contrib_ids,
-        max_inst_ids=args.max_inst_ids,
-        warp_conf_k=args.warp_conf_k,
-        warp_conf_thr=args.warp_conf_thr,
         sem_contrast_purity_thr=args.sem_contrast_purity_thr,
         sem_contrast_margin_thr=args.sem_contrast_margin_thr,
         sem_contrast_neg_lambda=args.sem_contrast_neg_lambda,
         inst_mlp_fill_conf=args.inst_mlp_fill_conf,
-        inst_mlp_hidden=args.inst_mlp_hidden,
-        inst_mlp_layers=args.inst_mlp_layers,
-        inst_mlp_dropout=args.inst_mlp_dropout,
-        inst_mlp_steps=args.inst_mlp_steps,
-        inst_mlp_batch_size=args.inst_mlp_batch_size,
-        inst_mlp_max_train_points=args.inst_mlp_max_train_points,
-        inst_mlp_posenc_freqs=args.inst_mlp_posenc_freqs,
         inst_mlp_teacher_min_votes=args.inst_mlp_teacher_min_votes,
         inst_mlp_teacher_margin=args.inst_mlp_teacher_margin,
         inst_mlp_teacher_entropy=args.inst_mlp_teacher_entropy,
@@ -3653,15 +2956,4 @@ if __name__ == "__main__":
         inst_mlp_protect_margin=args.inst_mlp_protect_margin,
         inst_mlp_protect_entropy=args.inst_mlp_protect_entropy,
         inst_mlp_overwrite_conf=args.inst_mlp_overwrite_conf,
-        sem_mlp_fill=args.sem_mlp_fill,
-        sem_mlp_fill_conf=args.sem_mlp_fill_conf,
-        sem_mlp_train_min_conf=args.sem_mlp_train_min_conf,
-        sem_mlp_train_min_votes=args.sem_mlp_train_min_votes,
-        sem_mlp_hidden=args.sem_mlp_hidden,
-        sem_mlp_layers=args.sem_mlp_layers,
-        sem_mlp_dropout=args.sem_mlp_dropout,
-        sem_mlp_steps=args.sem_mlp_steps,
-        sem_mlp_batch_size=args.sem_mlp_batch_size,
-        sem_mlp_max_train_points=args.sem_mlp_max_train_points,
-        sem_mlp_posenc_freqs=args.sem_mlp_posenc_freqs,
     )

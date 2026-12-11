@@ -1,5 +1,6 @@
 #!/bin/bash
-# MOS (8 scenes): train -> render -> evaluate (mIoU / PQ). large_corridor_* on the 1st GPU, old_room_* on the 2nd.
+# Panoptic segmentation, MOS (8 scenes): train. large_corridor_* on the 1st GPU, old_room_* on the 2nd.
+# Evaluate afterwards: bash scripts/eval_mos.sh
 #
 #   GPUS=0,1 bash scripts/train_mos.sh
 #
@@ -21,14 +22,11 @@ trap 'kill 0' INT TERM
 
 mkdir -p "${output_dir}"
 cp "$0" "${output_dir}/"
-echo "Evaluation Results" > "${output_dir}/eval_results.txt"
-echo "===================" >> "${output_dir}/eval_results.txt"
 
 run_scene() {
     local scene_name=$1
     local gpu=$2
     local model_dir="${output_dir}/${scene_name}_${suffix}"
-    local eval_out="${output_dir}/eval_results.txt"
     local warmup=()
     [[ -n "${WARMUP}" ]] && warmup=(--ply_dir "${WARMUP}/${scene_name}/point_cloud.ply")
 
@@ -54,8 +52,6 @@ run_scene() {
         --num_obj_slots 50 \
         --inst_min_gaussians 100 \
         --local_voting_epochs 1 \
-        --warp_conf_thr 0.8 \
-        --warp_conf_k 5 \
         --sem_incorrect_ratio_thr_iter0 0.9 \
         --sem_contrast_purity_thr 0.85 \
         --sem_contrast_margin_thr 0.20 \
@@ -63,8 +59,7 @@ run_scene() {
         --inst_final_sep_merge_max_sep_ratio 0.50 \
         --inst_final_sep_merge_containment 0.60 \
         --inst_mlp_fill_conf 0.6 \
-        --inst_mlp_max_train_points 1300000 \
-        --inst_mlp_overwrite_conf 0.65 \
+        --inst_mlp_overwrite_conf 0.5 \
         --inst_mlp_teacher_min_votes 1.0 \
         --inst_mlp_teacher_margin 0.50 \
         --inst_mlp_teacher_entropy 0.45 \
@@ -74,27 +69,6 @@ run_scene() {
         echo "[ERROR] Training failed: ${scene_name}" >&2
         return 1
     fi
-
-    echo "=========================================="
-    echo "Rendering ${scene_name} [GPU=${gpu}]"
-    echo "=========================================="
-    if ! CUDA_VISIBLE_DEVICES=${gpu} python render.py \
-        -m ${model_dir} \
-        --MOS \
-        --quiet; then
-        echo "[ERROR] Rendering failed: ${scene_name}; skipping eval" | tee -a "${eval_out}" >&2
-        return 1
-    fi
-
-    echo "=========================================="
-    echo "Evaluating ${scene_name}"
-    echo "=========================================="
-    result=$(python -m evaluation.evaluate \
-        --root_path ${DATA}/${scene_name} \
-        --exp_path  ${model_dir}/eval_render \
-        --MOS 2>&1)
-    echo "${result}"
-    echo "[${scene_name}] ${result}" >> "${eval_out}"
 }
 
 run_group() {

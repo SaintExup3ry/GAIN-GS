@@ -8,20 +8,20 @@ No GT-side Hungarian matching / per-object mIoU. Instead:
     predicted instance's Gaussian points and its dominant GT object's mesh points.
 
 GT label per Gaussian = object_id of nearest GT mesh face (opacity-aware floater gate,
-void faces ignored, optional --rs_filter to reduced-set objects). align.json from
+void faces ignored). align.json from
 eval3d_align.py must already exist per model_dir.
 """
 import os, json, argparse
 import numpy as np
 from scipy.spatial import cKDTree
-from evaluation.eval_gaussian3d import load_pred, load_align, load_gt, rs_instance_ids
+from evaluation.eval_gaussian3d import load_pred, load_align, load_gt
 
 np.random.seed(42)
 OPACITY_THR = 0.5
 SCENES = ["office_0", "office_2", "office_3", "office_4", "room_0", "room_1", "room_2"]
 
 
-def eval_scene(model_dir, mesh, info, rs_root=None, gate=True, weight_mode="none"):
+def eval_scene(model_dir, mesh, info, gate=True, weight_mode="none"):
     xyz, inst, sem, opac = load_pred(model_dir)
     s, R, t = load_align(model_dir)
     P = (s * (R @ xyz.T).T + t)                                  # COLMAP -> mesh frame
@@ -34,8 +34,6 @@ def eval_scene(model_dir, mesh, info, rs_root=None, gate=True, weight_mode="none
         hi = opac > OPACITY_THR
         med = float(np.median(d[hi])) if hi.any() else float(np.median(d))
         gt[d > 3.0 * med] = -1
-    if rs_root:                                                  # reduced-set (m2f) objects only
-        gt[~np.isin(gt, rs_instance_ids(rs_root))] = -1
 
     valid = gt >= 0
     pi, gi = inst[valid], gt[valid]
@@ -77,10 +75,8 @@ def eval_scene(model_dir, mesh, info, rs_root=None, gate=True, weight_mode="none
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ablation_root", default="output/replica_best")
+    ap.add_argument("--model_root", default="output/replica")
     ap.add_argument("--suffix", default="_test")
-    ap.add_argument("--rs_filter", action="store_true")
-    ap.add_argument("--preprocess_root", default="data/replica_preprocess")
     ap.add_argument("--weight", choices=["none", "opacity"], default="none")
     ap.add_argument("--scene", default=None)
     a = ap.parse_args()
@@ -89,17 +85,16 @@ def main():
     print(f"{'scene':10s}{'point_acc':>11}{'n_inst':>8}{'mean_CD(m)':>12}{'n_valid':>10}")
     accs, cds = [], []
     for sc in scenes:
-        md = f"{a.ablation_root}/{sc}{a.suffix}"
-        rs = f"{a.preprocess_root}/{sc}" if a.rs_filter else None
+        md = f"{a.model_root}/{sc}{a.suffix}"
         r = eval_scene(md, f"data/replica/replica_v1/{sc}/habitat/mesh_semantic.ply",
-                       f"data/replica/replica_v1/{sc}/habitat/info_semantic.json", rs, True, a.weight)
+                       f"data/replica/replica_v1/{sc}/habitat/info_semantic.json", True, a.weight)
         os.makedirs(f"{md}/eval3d", exist_ok=True)
         json.dump(r, open(f"{md}/eval3d/acc_chamfer.json", "w"), indent=2)
         accs.append(r["point_acc"]); cds.append(r["mean_chamfer"])
         print(f"{sc:10s}{r['point_acc']:11.3f}{r['n_inst']:8d}{r['mean_chamfer']:12.4f}{r['n_valid']:10d}")
     print(f"{'MEAN':10s}{np.mean(accs):11.3f}{'':8s}{np.nanmean(cds):12.4f}")
     print("\nper-instance Chamfer saved to <model_dir>/eval3d/acc_chamfer.json")
-    print(f"weight={a.weight}, rs_filter={a.rs_filter}, gate=on (3xmedianNN opac>0.5), seed=42")
+    print(f"weight={a.weight}, gate=on (3xmedianNN opac>0.5), seed=42")
 
 
 if __name__ == "__main__":

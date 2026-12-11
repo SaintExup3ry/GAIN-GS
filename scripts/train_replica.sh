@@ -1,5 +1,7 @@
 #!/bin/bash
-# Replica (7 scenes): train -> render -> evaluate (mIoU / PQ). office_* on the 1st GPU, room_* on the 2nd.
+# 3D Gaussian-level results, Replica (7 scenes): train on GT instance masks (<scene>/instance), instance only.
+# office_* on the 1st GPU, room_* on the 2nd.
+# Evaluate afterwards: bash scripts/eval_replica.sh (evaluation/EVAL3D.md).
 #
 #   GPUS=0,1 bash scripts/train_replica.sh
 #
@@ -14,21 +16,17 @@ output_dir=${OUT:-./output/replica}
 WARMUP=${WARMUP:-}
 IFS=, read -r -a GPU <<< "${GPUS:-0,1}"
 suffix="test"
-semantic_path="m2f_semantics"
-instance_path="m2f_instance"
+instance_path="instance"
 
 trap 'kill 0' INT TERM
 
 mkdir -p "${output_dir}"
 cp "$0" "${output_dir}/"
-echo "Evaluation Results" > "${output_dir}/eval_results.txt"
-echo "===================" >> "${output_dir}/eval_results.txt"
 
 run_scene() {
     local scene_name=$1
     local gpu=$2
     local model_dir="${output_dir}/${scene_name}_${suffix}"
-    local eval_out="${output_dir}/eval_results.txt"
     local warmup=()
     [[ -n "${WARMUP}" ]] && warmup=(--ply_dir "${WARMUP}/${scene_name}/point_cloud.ply")
 
@@ -44,62 +42,34 @@ run_scene() {
         --eval \
         "${warmup[@]}" \
         --depth_of_contrib_ids 7 \
-        --semantic_path "${semantic_path}" \
         --instance_path "${instance_path}" \
-        --warmup_iters 30000 \
+        --precomputed_instance_maps_dir "${DATA}/${scene_name}/${instance_path}" \
+        --skip_semantic \
         --lambda_normal 0.05 \
         --normal_start_iter 7000 \
-        --eval_iterations 10000 20000 30000 40000 50000 \
         --seed 42 \
-        --lambda_sem 1.0 \
-        --semantic_start_iter 30000 \
+        --lambda_sem 0.0 \
+        --semantic_start_iter -1 \
         --num_obj_slots 50 \
         --inst_min_gaussians 100 \
         --local_voting_epochs 1 \
         --inst_num_iters 7 \
-        --warp_conf_k 5 \
-        --warp_conf_thr 0.8 \
-        --sem_incorrect_ratio_thr_iter0 0.9 \
-        --sem_contrast_purity_thr 0.85 \
-        --sem_contrast_margin_thr 0.20 \
-        --sem_contrast_neg_lambda 1.00 \
-        --local_gate_min_weight_val 3.0 \
-        --inst_final_sep_merge_max_sep_ratio 0.30 \
-        --inst_final_sep_merge_containment 0.60 \
-        --inst_final_sep_merge_max_diff_cc_ratio 0.25 \
-        --sem_mlp_fill \
-        --sem_mlp_fill_conf 0.00 \
-        --sem_mlp_train_min_conf 0.55 \
-        --sem_mlp_train_min_votes 1.0 \
-        --sem_mlp_steps 1500 \
-        --sem_mlp_batch_size 8192 \
-        --sem_mlp_hidden 128 \
-        --sem_mlp_layers 4 \
-        --sem_mlp_dropout 0.10 \
-        --inst_mlp_fill_conf 0.6 ; then
+        --inst_local_size_norm \
+        --inst_local_size_norm_alpha 0.15 \
+        --inst_global_size_norm_alpha 0.0 \
+        --inst_final_sep_merge_max_sep_ratio 0.25 \
+        --inst_final_sep_merge_containment 0.80 \
+        --inst_mlp_fill_conf 0.0 \
+        --inst_mlp_overwrite_conf 0.5 \
+        --inst_mlp_teacher_min_votes 0.0 \
+        --inst_mlp_teacher_margin 0.0 \
+        --inst_mlp_teacher_entropy 1.0 \
+        --inst_mlp_protect_min_votes 0.0 \
+        --inst_mlp_protect_margin 0.70 \
+        --inst_mlp_protect_entropy 1.0; then
         echo "[ERROR] Training failed: ${scene_name}" >&2
         return 1
     fi
-
-    echo "=========================================="
-    echo "Rendering ${scene_name} [GPU=${gpu}]"
-    echo "=========================================="
-    if ! CUDA_VISIBLE_DEVICES=${gpu} python render.py \
-        -m ${model_dir} \
-        --quiet; then
-        echo "[ERROR] Rendering failed: ${scene_name}; skipping eval" | tee -a "${eval_out}" >&2
-        return 1
-    fi
-
-    echo "=========================================="
-    echo "Evaluating ${scene_name}"
-    echo "=========================================="
-    result=$(python -m evaluation.evaluate \
-        --root_path ${DATA}/${scene_name} \
-        --exp_path  ${model_dir}/eval_render \
-        2>&1)
-    echo "${result}"
-    echo "[${scene_name}] ${result}" >> "${eval_out}"
 }
 
 run_group() {

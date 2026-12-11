@@ -96,9 +96,9 @@ def compute_alignment(model_dir, scene, traj_txt, images_bin, mesh_ply, save=Tru
 REPLICA_SCENES = ["office_0", "office_2", "office_3", "office_4", "room_0", "room_1", "room_2"]
 
 
-def paths_for(scene, ablation_root="output/replica_ablation/full", suffix="_abl"):
+def paths_for(scene, model_root="output/replica", suffix="_test"):
     return dict(
-        model_dir=f"{ablation_root}/{scene}{suffix}",
+        model_dir=f"{model_root}/{scene}{suffix}",
         traj=f"data/replica/raw/from_dm_nerf/{scene}/traj_w_c.txt",
         images_bin=f"data/replica_preprocess/{scene}/sparse/0/images.bin",
         mesh=f"data/replica/replica_v1/{scene}/habitat/mesh_semantic.ply",
@@ -108,14 +108,14 @@ def paths_for(scene, ablation_root="output/replica_ablation/full", suffix="_abl"
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--scene", default=None, help="single scene; default = all 7")
-    ap.add_argument("--ablation_root", default="output/replica_ablation/full")
-    ap.add_argument("--suffix", default="_abl", help="model dir suffix, e.g. _abl or _test")
+    ap.add_argument("--model_root", default="output/replica")
+    ap.add_argument("--suffix", default="_test", help="model dir suffix, e.g. _test")
     args = ap.parse_args()
     scenes = [args.scene] if args.scene else REPLICA_SCENES
     print(f"{'scene':10s}{'n':>5}{'scale':>9}{'detR':>7}{'cam_resid':>11}{'NN_median':>11}{'NN_90pct':>10}  status")
     rows = []
     for sc in scenes:
-        p = paths_for(sc, args.ablation_root, args.suffix)
+        p = paths_for(sc, args.model_root, args.suffix)
         if not (os.path.isdir(p["model_dir"]) and os.path.exists(p["traj"]) and os.path.exists(p["mesh"])):
             print(f"{sc:10s}  MISSING ({p['model_dir']} / traj / mesh)")
             continue

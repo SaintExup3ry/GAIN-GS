@@ -5,7 +5,7 @@ in the format expected by evaluate.py.
 Usage (MOS):
     python render.py -m <model_path> --MOS [--iteration -1]
 
-Usage (ScanNet):
+Usage (LERF-Mask / Mip-NeRF 360):
     python render.py -m <model_path> [--iteration -1]
 
 Output under <model_path>/eval_render/:
@@ -40,14 +40,10 @@ def _save_label_png(arr: np.ndarray, path: str):
         img.save(path)
 
 
-def _load_gt_sem_vis(root_path, frame_id, is_mos):
-    """GT semantic을 colorize해서 RGB numpy로 반환."""
-    if is_mos:
-        path = os.path.join(root_path, "semantic", f"{frame_id:05d}.npy")
-        arr = np.load(path).astype(np.int64)
-    else:
-        path = os.path.join(root_path, "rs_semantics", f"{frame_id}.png")
-        arr = np.array(Image.open(path)).astype(np.int64)
+def _load_gt_sem_vis(root_path, frame_id):
+    """Colorize the MOS GT semantics and return them as an RGB numpy array."""
+    path = os.path.join(root_path, "semantic", f"{frame_id:05d}.npy")
+    arr = np.load(path).astype(np.int64)
     return visualize_obj(arr)
 
 
@@ -98,9 +94,9 @@ def render_for_eval(model_path, iteration, views, gaussians, pipeline,
             Image.fromarray(inst_vis, "RGB").save(os.path.join(inst_vis_dir, fname))
 
             # pred_vis (left) | GT_vis (right) per frame
-            if root_path is not None:
+            if is_mos and root_path is not None:
                 try:
-                    gt_vis = _load_gt_sem_vis(root_path, frame_id, is_mos)
+                    gt_vis = _load_gt_sem_vis(root_path, frame_id)
                     H, W = sem_vis.shape[:2]
                     if gt_vis.shape[:2] != (H, W):
                         gt_vis = np.array(Image.fromarray(gt_vis).resize((W, H), Image.NEAREST))

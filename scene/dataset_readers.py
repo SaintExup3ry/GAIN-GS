@@ -31,7 +31,6 @@ class CameraInfo(NamedTuple):
     height: int
     semantics: Any = None        # raw semantic map
     instances: Any = None        # raw instance map
-    sem_confidence: Any = None   # per-pixel semantic confidence (from m2f_probabilities)
 
 
 class SceneInfo(NamedTuple):
@@ -107,11 +106,6 @@ def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder, semantic_fo
             assert 1==2, f"Could not extract frame id from image name {image_name}"
         semantics = Image.open(semantic_path) if os.path.exists(semantic_path) else None
         instances = Image.open(instance_path) if os.path.exists(instance_path) else None
-        # m2f_probabilities에서 confidence 로드
-        conf_path = os.path.join(os.path.dirname(semantic_folder), "m2f_probabilities", f"{frame_id}.npz")
-        sem_confidence = None
-        if os.path.exists(conf_path):
-            sem_confidence = np.load(conf_path)["confidence"].astype(np.float32)
         cam_info = CameraInfo(uid=uid, R=R, T=T, FovY=FovY, FovX=FovX, image=image,
                               image_path=image_path, image_name=image_name, width=width, height=height, semantics=semantics, instances=instances)
         cam_infos.append(cam_info)

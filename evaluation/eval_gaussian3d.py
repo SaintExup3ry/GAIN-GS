@@ -6,7 +6,7 @@ Gaussian a GT instance (`object_id` of nearest GT face, opacity-aware floater ga
 Hungarian-match predicted clusters to GT clusters on Gaussian-membership IoU, and
 report 3D mIoU / Acc / PQ. plyfile + numpy + scipy only. Eval-only, deterministic (seed 42).
 
-Steps: 4 (per-Gaussian GT)  5 (match + metrics)  6 (driver/table, see run_eval3d_replica.sh).
+Steps: 4 (per-Gaussian GT)  5 (match + metrics)  6 (driver/table, see run_eval3d_all.py).
 """
 import os, glob, json, argparse
 import numpy as np
@@ -51,23 +51,6 @@ def load_gt(mesh_ply, info_json):
     info = json.load(open(info_json))
     id2label = np.array(info["id_to_label"])                        # object_id -> semantic class (-1/-2 void)
     return centroids, objid, id2label
-
-
-def rs_instance_ids(scene_root):
-    """Reduced-set (benchmark / m2f-evaluated) GT object_ids for a scene = union of
-    ids>0 over rs_instance/*.png. rs_instance shares the raw `instance` numbering
-    (verified pixel-exact 1:1) but keeps only the benchmark objects (rest -> 0).
-    Used to restrict GT mesh faces so m2f-trained models aren't penalised for objects
-    the benchmark/m2f never covers. Returns a sorted int64 array."""
-    from PIL import Image
-    files = sorted(glob.glob(os.path.join(scene_root, "rs_instance", "*.png")))
-    if not files:
-        raise FileNotFoundError(f"no rs_instance/*.png under {scene_root}")
-    ids = set()
-    for f in files:
-        ids |= set(np.unique(np.array(Image.open(f))).tolist())
-    ids.discard(0)
-    return np.array(sorted(ids), dtype=np.int64)
 
 
 # ----------------------------- Step 4: per-Gaussian GT -----------------------------
@@ -157,43 +140,12 @@ def coverage_gt_set(pred_inst, gt_inst, id2label):
     return out, sorted(covered_classes)
 
 
-# ----------------------------- granularity (Checkpoint B) -----------------------------
-def count_2d_pseudo_instances(scene_root, splits_json=None, inst_dir="m2f_instance"):
-    from PIL import Image
-    files = sorted(glob.glob(os.path.join(scene_root, inst_dir, "*.png")))
-    if splits_json and os.path.exists(splits_json):
-        sp = json.load(open(splits_json))
-        train = set(sp.get("train", sp.get("train_ids", [])))
-        if train:
-            def stem(f): return os.path.splitext(os.path.basename(f))[0]
-            tf = [f for f in files if stem(f) in train or stem(f).split('_')[-1] in {str(x) for x in train}]
-            if tf: files = tf
-    ids = set()
-    for f in files:
-        ids |= set(np.unique(np.array(Image.open(f))).tolist())
-    ids.discard(0)
-    return len(ids), len(files)
-
-
-def granularity_row(scene, model_dir, mesh_ply, info_json, scene_root):
-    _, objid, id2label = load_gt(mesh_ply, info_json)
-    nonvoid = sorted(int(o) for o in np.unique(objid) if o < len(id2label) and id2label[o] > 0)
-    n_gt = len(nonvoid)
-    n_2d, n_files = count_2d_pseudo_instances(scene_root, os.path.join(scene_root, "splits.json"))
-    _, inst, _, _ = load_pred(model_dir)
-    n_ours = int(len(np.unique(inst[inst > 0])))
-    return dict(scene=scene, n_gt_nonvoid=n_gt, n_2d_pseudo=n_2d, n_2d_files=n_files, n_ours=n_ours)
-
-
 # ----------------------------- main -----------------------------
-def run_scene(model_dir, mesh_ply, info_json, gt_set, iou_thresh, weight_mode, max_dist, rs_scene_root=None):
+def run_scene(model_dir, mesh_ply, info_json, gt_set, iou_thresh, weight_mode, max_dist):
     xyz, inst, sem, opac = load_pred(model_dir)
     align = load_align(model_dir)
     centroids, objid, id2label = load_gt(mesh_ply, info_json)
     P, d, gt_nonvoid, md, med_hi, floater_frac = assign_gt(xyz, opac, align, centroids, objid, id2label, max_dist)
-    if rs_scene_root:                                              # restrict GT to reduced-set objects (m2f)
-        rs_ids = rs_instance_ids(rs_scene_root)
-        gt_nonvoid[~np.isin(gt_nonvoid, rs_ids)] = -1
     os.makedirs(os.path.join(model_dir, "eval3d"), exist_ok=True)
     np.save(os.path.join(model_dir, "eval3d", "gaussian_gt.npy"), gt_nonvoid)
 
@@ -214,24 +166,15 @@ if __name__ == "__main__":
     ap.add_argument("--model_dir", required=True)
     ap.add_argument("--gt_mesh", required=True)
     ap.add_argument("--info_json", required=True)
-    ap.add_argument("--scene_root", default=None, help="data/replica_preprocess/<scene> (for 2D pseudo count)")
     ap.add_argument("--gt_set", choices=["nonvoid", "coverage"], default="nonvoid")
-    ap.add_argument("--rs_scene_root", default=None,
-                    help="data/replica_preprocess/<scene>: restrict GT mesh faces to the reduced-set "
-                         "(rs_instance) object ids, for m2f-trained models")
     ap.add_argument("--iou_thresh", type=float, default=0.5)
     ap.add_argument("--weight", choices=["none", "opacity"], default="none")
     ap.add_argument("--max_dist", default="auto")
-    ap.add_argument("--mode", choices=["metric", "granularity"], default="metric")
     args = ap.parse_args()
-    if args.mode == "granularity":
-        sc = os.path.basename(args.model_dir).replace("_abl", "")
-        print(json.dumps(granularity_row(sc, args.model_dir, args.gt_mesh, args.info_json, args.scene_root)))
-    else:
-        out = run_scene(args.model_dir, args.gt_mesh, args.info_json, args.gt_set,
-                        args.iou_thresh, args.weight, args.max_dist, args.rs_scene_root)
-        os.makedirs(os.path.join(args.model_dir, "eval3d"), exist_ok=True)
-        tag = f"{args.gt_set}_iou{args.iou_thresh}_w{args.weight}"
-        json.dump(out, open(os.path.join(args.model_dir, "eval3d", f"metrics_{tag}.json"), "w"), indent=2)
-        print(json.dumps({k: out[k] for k in ["gt_set", "iou_thresh", "weight", "mIoU", "acc", "pq",
-              "n_gt", "n_pred", "tp", "fp", "fn", "max_dist", "floater_frac"]}, indent=2))
+    out = run_scene(args.model_dir, args.gt_mesh, args.info_json, args.gt_set,
+                    args.iou_thresh, args.weight, args.max_dist)
+    os.makedirs(os.path.join(args.model_dir, "eval3d"), exist_ok=True)
+    tag = f"{args.gt_set}_iou{args.iou_thresh}_w{args.weight}"
+    json.dump(out, open(os.path.join(args.model_dir, "eval3d", f"metrics_{tag}.json"), "w"), indent=2)
+    print(json.dumps({k: out[k] for k in ["gt_set", "iou_thresh", "weight", "mIoU", "acc", "pq",
+          "n_gt", "n_pred", "tp", "fp", "fn", "max_dist", "floater_frac"]}, indent=2))
