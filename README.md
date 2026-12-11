@@ -14,7 +14,6 @@
 This repository is the official PyTorch code of the paper [TODO: Paper Title](TODO).
 
 ## News & Updates
-  - [ ] TODO: warm-up PLYs and trained models will be released.
   - [ ] TODO: paper on arXiv.
   - [x] Our code is released!
 
