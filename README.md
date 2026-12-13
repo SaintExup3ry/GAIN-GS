@@ -16,9 +16,8 @@ KAIST AI
 
 </div>
 
-<p align="center">
-  <video src="https://github.com/user-attachments/assets/7aa7a1e0-ee10-4c9b-b545-19d0b84c0963" controls muted width="100%"></video>
-</p>
+https://github.com/user-attachments/assets/7aa7a1e0-ee10-4c9b-b545-19d0b84c0963
+
 <p align="center"><em>Every Gaussian carries a discrete identity, including occluded and interior ones, so an object can be
 selected, extracted or removed as one complete set of Gaussians.</em></p>
 
