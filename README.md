@@ -1,8 +1,6 @@
 <div align="center">
 
-# The Geometry of Identity:<br>Geometry-Anchored Instance Segmentation for Every Gaussian
-
-**AAAI 2027**
+# The Geometry of Identity: Geometry-Anchored Instance Segmentation for Every Gaussian (AAAI 2027)
 
 Jinwoo Lee<sup>\*</sup> &nbsp;·&nbsp; Suin Lee<sup>\*</sup> &nbsp;·&nbsp; Hyunjung Shim<sup>†</sup>
 
