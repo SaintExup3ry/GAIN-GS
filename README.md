@@ -16,10 +16,8 @@ KAIST AI
 
 </div>
 
-<!-- TODO: teaser video. Drag teaser_readme.mp4 (720p, 9.2 MB) into a comment box or the README editor on github.com and
-     replace TODO in the src below with the https://github.com/user-attachments/assets/... URL that GitHub inserts. -->
 <p align="center">
-  <video src="TODO" controls muted width="100%"></video>
+  <video src="https://github.com/user-attachments/assets/7aa7a1e0-ee10-4c9b-b545-19d0b84c0963" controls muted width="100%"></video>
 </p>
 <p align="center"><em>Every Gaussian carries a discrete identity, including occluded and interior ones, so an object can be
 selected, extracted or removed as one complete set of Gaussians.</em></p>
