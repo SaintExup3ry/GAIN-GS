@@ -9,7 +9,7 @@ KAIST AI
 <sup>\*</sup>Equal contribution &nbsp;·&nbsp; <sup>†</sup>Corresponding author
 
 <a href="https://adios42.github.io/The_Geometry_of_Identity_AAAI27-/"><img src="https://img.shields.io/badge/Project-Page-6E56CF.svg"></a>
-<a href="TODO"><img src="https://img.shields.io/badge/arXiv%20paper-TODO-b31b1b.svg"></a>
+<a href="https://arxiv.org/abs/2612.33904"><img src="https://img.shields.io/badge/arXiv-2612.33904-b31b1b.svg"></a>
 <a href="https://adios42.github.io/The_Geometry_of_Identity_AAAI27-/#video"><img src="https://img.shields.io/badge/Demo-Video-2EA44F.svg"></a>
 
 </div>
@@ -22,7 +22,7 @@ selected, extracted or removed as one complete set of Gaussians.</em></p>
 This repository is the official PyTorch code of the paper.
 
 ## News & Updates
-  - [ ] TODO: paper on arXiv.
+  - [x] The paper is on [arXiv](https://arxiv.org/abs/2612.33904).
   - [x] Our code is released!
   - [x] The [project page](https://adios42.github.io/The_Geometry_of_Identity_AAAI27-/) is online, with the teaser and the demo video.
   - [x] The paper is accepted to AAAI 2027.
@@ -250,10 +250,10 @@ its [Gaussian-Splatting License](LICENSE.md), for non-commercial research and ev
 ## Citation
 
 ```bibtex
-@inproceedings{lee2027geometry,
-  title     = {The Geometry of Identity: Geometry-Anchored Instance Segmentation for Every Gaussian},
-  author    = {Lee, Jinwoo and Lee, Suin and Shim, Hyunjung},
-  booktitle = {Proceedings of the AAAI Conference on Artificial Intelligence},
-  year      = {2027}
+@article{lee2026geometry,
+  title={The Geometry of Identity: Geometry-Anchored Instance Segmentation for Every Gaussian},
+  author={Lee, Jinwoo and Lee, Suin and Shim, Hyunjung},
+  journal={arXiv preprint arXiv:2612.33904},
+  year={2026}
 }
 ```
