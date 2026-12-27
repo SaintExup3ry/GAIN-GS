@@ -5,13 +5,16 @@
 #   GPUS=0,1 bash scripts/train_mipnerf360.sh
 #
 # Env: GPUS   comma-separated GPU ids (one GPU runs all scenes sequentially)
-#      DATA   dataset root (default ./data_legacy/mipNerf360)
+#      DATA   dataset root (default ./data/mipnerf360)
 #      OUT    output root  (default ./output/mipnerf360)
+#      MASK   folder of the 2D instance masks used for training (default object_mask_perview, per-view SAM masks;
+#             object_mask for the DEVA-tracked masks of SemanticFoam)
 #      WARMUP optional dir with <scene>/point_cloud.ply from the geometry warm-up; skips the first 30k iterations
 set -euo pipefail
 
-DATA=${DATA:-./data_legacy/mipNerf360}
+DATA=${DATA:-./data/mipnerf360}
 output_dir=${OUT:-./output/mipnerf360}
+MASK=${MASK:-object_mask_perview}
 WARMUP=${WARMUP:-}
 IFS=, read -r -a GPU <<< "${GPUS:-0,1}"
 suffix="test"
@@ -26,7 +29,7 @@ run_scene() {
     local gpu=$2
     local model_dir="${output_dir}/${scene_name}_${suffix}"
     local scene_dir="${DATA}/${scene_name}"
-    local mask_dir="${scene_dir}/object_mask_original"
+    local mask_dir="${scene_dir}/${MASK}"
     local warmup=()
     [[ -n "${WARMUP}" ]] && warmup=(--ply_dir "${WARMUP}/${scene_name}/point_cloud.ply")
     # garden: cameras on CPU (GPU OOM otherwise).
@@ -49,7 +52,7 @@ run_scene() {
         --lambda_sem 0.0 \
         --semantic_start_iter -1 \
         --num_obj_slots 50 \
-        --instance_path object_mask_original \
+        --instance_path "${MASK}" \
         "${warmup[@]}" \
         "${extra[@]}" \
         --precomputed_instance_maps_dir "${mask_dir}" \

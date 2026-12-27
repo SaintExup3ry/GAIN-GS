@@ -5,12 +5,12 @@
 #   GPUS=0,1 bash scripts/eval_lerf.sh
 #
 # Env: GPUS   comma-separated GPU ids (one GPU renders all scenes sequentially)
-#      DATA   dataset root (default ./data_legacy/lerf)
+#      DATA   dataset root (default ./data/lerf)
 #      OUT    output root of the trained models (default ./output/lerf)
 # Writes ${OUT}/eval_results.txt (one line per scene + the mean).
 set -euo pipefail
 
-DATA=${DATA:-./data_legacy/lerf}
+DATA=${DATA:-./data/lerf}
 output_dir=${OUT:-./output/lerf}
 IFS=, read -r -a GPU <<< "${GPUS:-0,1}"
 suffix="test"

@@ -81,7 +81,9 @@ mIoU is the mean IoU over GT objects, so it is sensitive to over-segmentation an
 ```bash
 python -m evaluation.run_eval3d_all --model_root output/replica --suffix _test
 ```
-Output: TABLE 1 (coverage/nonvoid × τ=0.5/0.25, mIoU·Acc·PQ), gate on/off, opacity sensitivity.
+Run after STEP 2-A (Acc / CD are read from `acc_chamfer.json`). Coverage GT set, τ=0.5, floater gate on.
+Output: the Table 3 rows, Acc / mIoU / PQ / CD per scene and for Office / Room / Mean, on screen and in
+`<model_root>/eval_results.txt`.
 Saved: `<model_dir>/eval3d/metrics_all.json` for each model.
 
 ### A single scene directly (paths must be given explicitly)

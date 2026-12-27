@@ -5,12 +5,12 @@
 #   GPUS=0,1 bash scripts/eval_mipnerf360.sh
 #
 # Env: GPUS   comma-separated GPU ids (one GPU renders all scenes sequentially)
-#      DATA   dataset root (default ./data_legacy/mipNerf360)
+#      DATA   dataset root (default ./data/mipnerf360)
 #      OUT    output root of the trained models (default ./output/mipnerf360)
 # Writes ${OUT}/eval_results.txt (one line per scene + the mean).
 set -euo pipefail
 
-DATA=${DATA:-./data_legacy/mipNerf360}
+DATA=${DATA:-./data/mipnerf360}
 output_dir=${OUT:-./output/mipnerf360}
 IFS=, read -r -a GPU <<< "${GPUS:-0,1}"
 suffix="test"

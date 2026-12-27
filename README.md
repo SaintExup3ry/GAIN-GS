@@ -95,21 +95,53 @@ pixel, the Gaussians that render the instance ids and the Gaussians around the m
 ### Datasets
 
 Each scene is a COLMAP reconstruction (`images/`, `sparse/0/`) plus the 2D masks used for training and the labels used
-for evaluation. TODO: download links of the preprocessed scenes.
+for evaluation. All four datasets are built from publicly released data; our own processing is only the COLMAP model
+from the GT camera poses (Replica, Messy Rooms) and the label-format conversion. The COLMAP steps need
+[COLMAP](https://colmap.github.io/) (3.8+; run its GPU mode on the host, not inside Docker).
 
 **LERF-Mask** (figurines, ramen, teatime) and **Mip-NeRF 360** (bonsai, counter, garden, kitchen, room): instance masks
 per object, no semantic classes.
+  - Images and COLMAP models: the LERF-Mask scenes of [Gaussian Grouping](https://github.com/lkeab/gaussian-grouping)
+    (e.g. [figurines.zip](https://huggingface.co/mqye/Gaussian-Grouping/resolve/main/data/lerf_mask/figurines.zip)) and
+    the original [Mip-NeRF 360](https://jonbarron.info/mipnerf360/) scenes (`images_4/` renamed to `images/`, `sparse/0/`).
+  - Training masks: our per-view 2D masks (`object_mask_perview/`), generated with SAM for every view independently,
+    following Gaussian Grouping. Download: [object_mask_perview.zip](https://drive.google.com/file/d/1qo-_ylR_eRv17GuOOnIuYU0z-RPM51-c/view?usp=sharing) and unzip it in `data/`.
+  - Evaluation masks: the per-object masks of [SemanticFoam](https://github.com/AmrMSharafeldin/semanticfoam)
+    ([Google Drive](https://drive.google.com/drive/folders/1iWyFPLfbhGgq-yfzaWqLflM68R-otFSp?usp=drive_link),
+    `segmentation_labels/`).
+
+The per-view masks are the masks before tracking: their ids are not consistent across views, and our method does not
+need them to be, so no video tracker (e.g. DEVA) is required. The DEVA-tracked masks used by Gaussian Grouping and
+SemanticFoam (`object_mask/` in the SemanticFoam Drive) can be used instead with `MASK=object_mask`.
 ```
-data_legacy/
+data/
 ├── lerf/<scene>/
 │   ├── images/  sparse/
-│   ├── object_mask_original/       2D instance masks used for training
+│   ├── object_mask_perview/        per-view 2D instance masks used for training
 │   └── segmentation_labels/masks/  evaluation masks of the annotated objects
-└── mipNerf360/<scene>/             same layout
+└── mipnerf360/<scene>/             same layout
 ```
 
 **Replica** (office_0, office_2-4, room_0-2): GT 2D instance masks for training (instance only, no semantic classes);
-the Gaussians are evaluated in 3D against the GT mesh.
+the Gaussians are evaluated in 3D against the GT mesh. Download
+  - the Replica renders of [Semantic-NeRF](https://github.com/Harry-Zhi/semantic_nerf)
+    ([Dropbox](https://www.dropbox.com/sh/9yu1elddll00sdl/AAC-rSJdLX0C6HhKXGKMOIija?dl=0), `<scene>.zip`) to
+    `data/replica/raw/from_semantic_nerf/<scene>/Sequence_1/` (images, depth, poses),
+  - the Replica data of [DM-NeRF](https://github.com/vLAR-group/DM-NeRF)
+    ([replica.zip](https://www.dropbox.com/s/t1bref0zrmbq1gl/replica.zip?dl=0)) to `data/replica/raw/from_dm_nerf/<scene>/`
+    (GT 2D instance masks, camera trajectories),
+  - the [Replica dataset](https://github.com/facebookresearch/Replica-Dataset) (`./download.sh data/replica/replica_v1`)
+    for the GT meshes,
+
+and build the scenes (the preprocessing of [Panoptic Lifting](https://github.com/nihalsid/panoptic-lifting); every 4th
+frame is a test frame):
+```bash
+python tools/preprocess_replica.py --raw_root data/replica/raw --replica_v1 data/replica/replica_v1 --out_root data/replica_preprocess
+for s in office_0 office_2 office_3 office_4 room_0 room_1 room_2; do
+  python tools/convert_meta.py -s data/replica_preprocess/$s --dataset replica_preprocess --use_gt_poses --triangulate \
+      --metadata_path data/replica_preprocess/$s/pose --camera PINHOLE
+done
+```
 ```
 data/replica_preprocess/<scene>/
 ├── images/  sparse/  splits.json
@@ -119,10 +151,23 @@ The 3D evaluation on Replica also reads the GT mesh (`data/replica/replica_v1/<s
 (`data/replica/raw/from_dm_nerf/<scene>/traj_w_c.txt`); see [evaluation/EVAL3D.md](evaluation/EVAL3D.md).
 
 **Messy Rooms (MOS)** (large_corridor and old_room, each with 25 / 50 / 100 / 500 objects): Detic labels for training.
+Download the Messy Rooms dataset of [Contrastive Lift](https://github.com/yashbhalgat/Contrastive-Lift)
+([Figshare](https://figshare.com/s/b195ce8bd8eafe79762b)) to `data/mos/`; it already contains the Detic predictions
+and the ground truth. Then convert the Detic labels to PNG, write the train/test split (the last 20% of the frames are
+test frames, as in Contrastive Lift) and build the COLMAP models:
+```bash
+python tools/convert_npy_to_png.py --data_root data/mos --src_folder detic_semantic --dst_folder detic_semantic_obj
+python tools/convert_npy_to_png.py --data_root data/mos --src_folder detic_instance --dst_folder detic_instance_obj
+python tools/make_mos_splits.py --data_root data/mos
+for s in data/mos/*/; do
+  cp -r $s/color $s/images
+  python tools/convert_meta.py -s $s --dataset mos --use_gt_poses --triangulate --metadata_path $s/metadata.json --camera PINHOLE
+done
+```
 ```
 data/mos/<scene>/
 ├── images/  sparse/  splits.json
-├── detic_semantic_obj/  detic_instance_obj/   Detic 2D labels used for training (tools/convert_npy_to_png.py)
+├── detic_semantic_obj/  detic_instance_obj/   Detic 2D labels used for training
 └── semantic/  instance/                       ground truth for evaluation
 ```
 
@@ -156,7 +201,7 @@ Each script trains every scene of its dataset with the setting of the paper, two
 followed by evidence-guided lifting, semantic consensus (Messy Rooms) and identity completion. LERF-Mask, Mip-NeRF 360
 and Replica are trained on 2D instance masks only; Messy Rooms also uses the Detic semantic labels.
 
-`DATA` and `OUT` override the dataset and output roots (defaults: `./data_legacy/lerf`, `./data_legacy/mipNerf360`,
+`DATA` and `OUT` override the dataset and output roots (defaults: `./data/lerf`, `./data/mipnerf360`,
 `./data/mos`, `./data/replica_preprocess`; `./output/{lerf,mipnerf360,mos,replica}`). To start from warm-up Gaussians instead of
 training them, set `WARMUP` to a directory with `<scene>/point_cloud.ply`, e.g.
 ```bash
@@ -190,7 +235,7 @@ Each script reads the models from the same `OUT` as the training script.
 One model can also be evaluated directly:
 ```bash
 python render.py -m output/lerf/ramen_test
-python -m evaluation.evaluate_ovs -m output/lerf/ramen_test -s data_legacy/lerf/ramen
+python -m evaluation.evaluate_ovs -m output/lerf/ramen_test -s data/lerf/ramen
 python render.py -m output/mos/large_corridor_25_test --MOS
 python -m evaluation.evaluate --root_path data/mos/large_corridor_25 --exp_path output/mos/large_corridor_25_test/eval_render
 ```
@@ -225,7 +270,7 @@ python -c "import sys, numpy as np; from PIL import Image; x, y = map(int, sys.a
 ├── util/                     camera math, panoptic quality, metrics
 ├── evaluation/               2D and 3D evaluation
 ├── applications/             object extraction and removal
-├── tools/                    COLMAP conversion (convert.py), MOS Detic label conversion
+├── tools/                    dataset preprocessing: COLMAP from GT poses, Replica scenes, Messy Rooms labels and splits
 ├── submodules/               CUDA extensions
 ├── scripts/                  environment, training and evaluation entry points
 └── assets/                   README figures
@@ -241,6 +286,11 @@ We sincerely appreciate the following works:
   - [Panoptic Lifting](https://github.com/nihalsid/panoptic-lifting)
   - [Gaussian Grouping](https://github.com/lkeab/gaussian-grouping)
   - [Detic](https://github.com/facebookresearch/Detic)
+
+and the datasets of [SemanticFoam](https://github.com/AmrMSharafeldin/semanticfoam),
+[Contrastive Lift](https://github.com/yashbhalgat/Contrastive-Lift), [Semantic-NeRF](https://github.com/Harry-Zhi/semantic_nerf),
+[DM-NeRF](https://github.com/vLAR-group/DM-NeRF), [Replica](https://github.com/facebookresearch/Replica-Dataset),
+[LERF](https://www.lerf.io/) and [Mip-NeRF 360](https://jonbarron.info/mipnerf360/).
 
 ## License
 

@@ -7,7 +7,6 @@ dist/
 
 # data, results, checkpoints
 data/
-data_legacy/
 output/
 warmup*/
 checkpoints/
